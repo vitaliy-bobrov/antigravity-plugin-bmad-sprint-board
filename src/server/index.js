@@ -189,7 +189,7 @@ export function createBmadServer(options = {}) {
 
   const server = new McpServer({
     name: 'bmad-sprint-board',
-    version: '1.1.4',
+    version: '1.1.5',
   })
 
   let cachedRoots = []

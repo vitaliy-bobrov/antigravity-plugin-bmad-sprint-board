@@ -342,6 +342,13 @@ export async function validatePlugin(pluginDir = DEFAULT_PLUGIN_DIR, { checkMcpS
             add('error', 'mcp_config.json', 'server-object', `mcpServers.${serverKey} must be an object.`)
             continue
           }
+          if (manifest?.name) {
+            const prefix = `mcp_${manifest.name}_${serverKey}_`
+            const remaining = 64 - prefix.length
+            if (prefix.length > 32) {
+              add('warning', 'mcp_config.json', 'mcp-tool-prefix-length', `Server "${serverKey}": tools with names longer than ${remaining} characters won't load because prefix "${prefix}" is ${prefix.length} chars (max tool name 64). Shorten the plugin or server name.`)
+            }
+          }
           const isStdio = typeof cfg.command === 'string'
           const isHttp = typeof cfg.url === 'string' || typeof cfg.serverUrl === 'string'
           if (!isStdio && !isHttp) {

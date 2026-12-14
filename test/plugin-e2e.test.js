@@ -405,7 +405,7 @@ test('plugin manifests, hooks.json, skills, and dist/ bundles are valid and in s
   assert.ok(fs.existsSync(path.join(ROOT, manifest.logo)))
 
   const mcpCfg = JSON.parse(fs.readFileSync(path.join(ROOT, 'mcp_config.json'), 'utf8'))
-  assert.equal(mcpCfg.mcpServers['bmad-board'].command, 'node')
+  assert.equal(mcpCfg.mcpServers.bmad.command, 'node')
 
   const hooksCfg = JSON.parse(fs.readFileSync(path.join(ROOT, 'hooks.json'), 'utf8'))
   assert.ok(Array.isArray(hooksCfg['bmad-sprint-board'].SessionStart))
