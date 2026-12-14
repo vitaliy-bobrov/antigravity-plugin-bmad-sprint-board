@@ -35,6 +35,25 @@ const STATUS_TONE = {
 
 const GUARDRAIL_CHECKS = ['REQ', 'B1', 'B3', 'U1', 'U2', 'E2', 'C1', 'C2', 'L2', 'L3', 'L4']
 
+const ICONS = {
+  layers: '<polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/>',
+  refresh: '<path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/>',
+  chevron: '<polyline points="9 18 15 12 9 6"/>',
+  minus: '<line x1="5" y1="12" x2="19" y2="12"/>',
+  plus: '<line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/>',
+  pause: '<rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/>',
+  play: '<polygon points="6 4 20 12 6 20 6 4"/>',
+  x: '<line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>',
+  folder: '<path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/>',
+  compass: '<circle cx="12" cy="12" r="10"/><polygon points="16.24 7.76 14.12 14.12 7.76 16.24 9.88 9.88 16.24 7.76"/>',
+  file: '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/>',
+}
+
+function icon(name, extraClass = '') {
+  const path = ICONS[name] ?? ''
+  return `<svg class="icon${extraClass ? ` ${extraClass}` : ''}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${path}</svg>`
+}
+
 function esc(str) {
   return String(str ?? '')
     .replace(/&/g, '&amp;')
@@ -438,9 +457,9 @@ function renderStatusView(init, live, settings) {
     const tone = STATUS_TONE[lane.status] ?? 'neutral'
     return `<div class="lane">
       <button type="button" class="lane-toggle" data-toggle-lane="${esc(lane.status)}" aria-expanded="${!folded}">
-        <span style="width:8px;font-size:10px;color:var(--bmad-muted)">${folded ? '▸' : '▾'}</span>
+        ${icon('chevron', 'icon-sm lane-chevron')}
         <span class="tag" data-tone="${tone}">${esc(lane.status)}</span>
-        <span style="font-size:12px;font-weight:600;flex:1">${lane.count} ticket${lane.count === 1 ? '' : 's'}</span>
+        <span style="font-size:12px;font-weight:500;flex:1">${lane.count} ticket${lane.count === 1 ? '' : 's'}</span>
       </button>
       ${folded ? '' : `<div class="lane-body">${tickets.map((t) => renderTicketCard(t, live.activeByTicket)).join('')}</div>`}
     </div>`
@@ -579,15 +598,19 @@ function renderLiveGraphView(init, live) {
 
     <div class="graph-toolbar">
       <div class="split-actions">
-        ${['all', 'open', 'active'].map((f) => `<button type="button" class="btn btn-sm ${state.graphFilter === f ? 'btn-primary' : ''}" data-graph-filter="${f}">${f === 'all' ? 'All Tickets' : f === 'open' ? 'Open Only' : 'Active & Neighbors'}</button>`).join('')}
-        ${state.selectedAgentId ? `<button type="button" class="btn btn-sm" data-clear-agent-focus="1">Clear focus ✕</button>` : ''}
+        <div class="segmented" role="group" aria-label="Filter graph tickets">
+          ${['all', 'open', 'active'].map((f) => `<button type="button" class="segmented-btn" aria-pressed="${state.graphFilter === f}" data-graph-filter="${f}">${f === 'all' ? 'All Tickets' : f === 'open' ? 'Open Only' : 'Active & Neighbors'}</button>`).join('')}
+        </div>
+        ${state.selectedAgentId ? `<button type="button" class="btn btn-sm" data-clear-agent-focus="1">${icon('x', 'icon-sm')} Clear focus</button>` : ''}
       </div>
       <div class="split-actions">
-        <button type="button" class="btn btn-sm" data-graph-zoom="-0.15" aria-label="Zoom out">−</button>
-        <span class="field-desc" style="min-width:38px;text-align:center">${Math.round(state.graphZoom * 100)}%</span>
-        <button type="button" class="btn btn-sm" data-graph-zoom="0.15" aria-label="Zoom in">+</button>
-        <button type="button" class="btn btn-sm" data-graph-zoom="reset">Reset</button>
-        <button type="button" class="btn btn-sm" data-toggle-pause="1">${state.livePaused ? 'Resume live' : 'Pause live'}</button>
+        <div class="segmented" role="group" aria-label="Graph zoom">
+          <button type="button" class="segmented-btn" data-graph-zoom="-0.15" aria-label="Zoom out">${icon('minus', 'icon-sm')}</button>
+          <span class="segmented-label">${Math.round(state.graphZoom * 100)}%</span>
+          <button type="button" class="segmented-btn" data-graph-zoom="0.15" aria-label="Zoom in">${icon('plus', 'icon-sm')}</button>
+          <button type="button" class="segmented-btn" data-graph-zoom="reset">Reset</button>
+        </div>
+        <button type="button" class="btn btn-sm" data-toggle-pause="1">${state.livePaused ? `${icon('play', 'icon-sm')} Resume` : `${icon('pause', 'icon-sm')} Pause`}</button>
       </div>
     </div>
 
@@ -651,8 +674,8 @@ function renderKanbanView(init, live) {
         <option value="all">All Types</option>
         ${types.map((tp) => `<option value="${esc(tp)}" ${state.kanbanType === tp ? 'selected' : ''}>${esc(tp)}</option>`).join('')}
       </select>
-      <label class="btn btn-sm"><input type="checkbox" data-kanban-live ${state.kanbanOnlyLive ? 'checked' : ''} /> Active only</label>
-      <label class="btn btn-sm"><input type="checkbox" data-kanban-hitl ${state.kanbanOnlyHitl ? 'checked' : ''} /> HITL only</label>
+      <label class="switch-label"><input type="checkbox" role="switch" class="ag-switch" data-kanban-live ${state.kanbanOnlyLive ? 'checked' : ''} /> Active only</label>
+      <label class="switch-label"><input type="checkbox" role="switch" class="ag-switch" data-kanban-hitl ${state.kanbanOnlyHitl ? 'checked' : ''} /> HITL only</label>
     </div>
     <div class="kanban-cols">
       ${cols.map((col) => `<div class="kanban-col">
@@ -795,14 +818,14 @@ function renderSettingsView(settings) {
           <strong>Auto-discover BMAD workspaces</strong>
           <div class="field-desc">Register workspaces automatically on <code>SessionStart</code>.</div>
         </div>
-        <input type="checkbox" data-setting="hooks.trackWorkspaceOnSessionStart" ${h.trackWorkspaceOnSessionStart ? 'checked' : ''} />
+        <input type="checkbox" role="switch" class="ag-switch" aria-label="Auto-discover BMAD workspaces" data-setting="hooks.trackWorkspaceOnSessionStart" ${h.trackWorkspaceOnSessionStart ? 'checked' : ''} />
       </div>
       <div class="field-row">
         <div>
           <strong>Live agent & parallel telemetry</strong>
           <div class="field-desc">Track active agents, subagents, and <code>/swarm</code> workers for the Live Graph.</div>
         </div>
-        <input type="checkbox" data-setting="hooks.liveAgentTelemetry" ${h.liveAgentTelemetry ? 'checked' : ''} />
+        <input type="checkbox" role="switch" class="ag-switch" aria-label="Live agent and parallel telemetry" data-setting="hooks.liveAgentTelemetry" ${h.liveAgentTelemetry ? 'checked' : ''} />
       </div>
       <div class="field-row">
         <div>
@@ -863,7 +886,7 @@ function renderSettingsView(settings) {
           <strong>Auto-sync model context</strong>
           <div class="field-desc">Inform agent silently when you click a ticket or initiative.</div>
         </div>
-        <input type="checkbox" data-setting="live.autoSyncModelContext" ${l.autoSyncModelContext ? 'checked' : ''} />
+        <input type="checkbox" role="switch" class="ag-switch" aria-label="Auto-sync model context" data-setting="live.autoSyncModelContext" ${l.autoSyncModelContext ? 'checked' : ''} />
       </div>
       <div class="field-row">
         <div>
@@ -881,7 +904,7 @@ function renderSettingsView(settings) {
           <strong>Show quiet footnote notes (L1 / E1)</strong>
           <div class="field-desc">Display ignored files & empty initiative counts beneath gaps.</div>
         </div>
-        <input type="checkbox" data-setting="ui.showIgnoredNotes" ${u.showIgnoredNotes ? 'checked' : ''} />
+        <input type="checkbox" role="switch" class="ag-switch" aria-label="Show quiet footnote notes" data-setting="ui.showIgnoredNotes" ${u.showIgnoredNotes ? 'checked' : ''} />
       </div>
     </div>
 
@@ -899,14 +922,14 @@ function renderWorkspaceFinderBox({ heading = 'Open or Discover a BMAD v7+ Proje
       <div style="display:flex;gap:6px;flex-wrap:wrap">
         <input type="text" class="text-input" style="flex:1;min-width:210px" placeholder="~/projects/my-bmad-app or ~/projects (to scan subfolders)" data-ws-input value="${esc(state.addWsDraft)}" ${busy ? 'disabled' : ''} />
         <button type="button" class="btn btn-primary" data-add-ws="1" ${busy ? 'disabled' : ''}>${busy ? 'Working…' : 'Open Workspace'}</button>
-        <button type="button" class="btn" data-scan-folder="1" ${busy ? 'disabled' : ''} title="Scan subfolders (up to 3 levels) for BMAD v7+ projects">Scan Folder</button>
+        <button type="button" class="btn" data-scan-folder="1" ${busy ? 'disabled' : ''} title="Scan subfolders (up to 3 levels) for BMAD v7+ projects">${icon('folder', 'icon-sm')} Scan Folder</button>
       </div>
       <div class="split-actions">
-        <button type="button" class="btn btn-sm" data-discover-projects="1" ${busy ? 'disabled' : ''}>↻ Auto-Discover Antigravity Projects</button>
+        <button type="button" class="btn btn-sm" data-discover-projects="1" ${busy ? 'disabled' : ''}>${icon('compass', 'icon-sm')} Auto-Discover Antigravity Projects</button>
         ${!compact ? '<span class="field-desc">Checks Antigravity project configs, recent workspaces, and supports <code>~</code> paths.</span>' : ''}
       </div>
       ${state.wsActionError ? `<div class="warning-banner" style="padding:6px 9px;font-size:11.5px">${esc(state.wsActionError)}</div>` : ''}
-      ${state.wsActionInfo ? `<div class="field-desc" style="color:var(--bmad-brand);font-weight:600">${esc(state.wsActionInfo)}</div>` : ''}
+      ${state.wsActionInfo ? `<div class="field-desc" style="color:var(--ag-info);font-weight:600">${esc(state.wsActionInfo)}</div>` : ''}
     </div>
   `
 }
@@ -918,7 +941,7 @@ function renderDrawer() {
       <div class="drawer-panel" role="dialog" aria-label="File preview">
         <div class="topbar-row">
           <strong style="font-size:13px">${esc(fp.path)}</strong>
-          <button type="button" class="btn btn-sm" data-close-drawer="1">Close</button>
+          <button type="button" class="btn btn-icon btn-ghost" data-close-drawer="1" aria-label="Close file preview">${icon('x')}</button>
         </div>
         ${fp.truncated ? '<div class="tag" data-tone="warn">Showing first 64 KiB (read-only)</div>' : ''}
         <pre class="code-preview">${esc(fp.content)}</pre>
@@ -943,12 +966,12 @@ function renderDrawer() {
           <span class="tag">${esc(t.type)}</span>
           ${t.hitl ? '<span class="tag" data-tone="warn">HITL</span>' : ''}
         </div>
-        <button type="button" class="btn btn-sm" data-close-drawer="1">Close</button>
+        <button type="button" class="btn btn-icon btn-ghost" data-close-drawer="1" aria-label="Close ticket details">${icon('x')}</button>
       </div>
       <h3 style="margin:0;font-size:15px">${esc(t.title)}</h3>
       <div class="field-desc">Epic: <strong>${esc(t.epicTitle)}</strong> (${esc(t.epicSlug)})</div>
 
-      ${liveAgents.length > 0 ? `<div class="card" style="border-color:var(--bmad-success)">
+      ${liveAgents.length > 0 ? `<div class="card" style="border-color:var(--ag-success-border)">
         <div class="section-head"><span>Active Antigravity Agents on this ticket</span></div>
         ${liveAgents.map((a) => `<div class="ticket-top">
           <span class="tag" data-tone="success">● ${esc(a.status)}</span>
@@ -958,7 +981,7 @@ function renderDrawer() {
       </div>` : ''}
 
       <div class="card">
-        ${t.blockedReason ? `<div style="color:var(--bmad-error)"><strong>Blocked:</strong> ${esc(t.blockedReason)}</div>` : ''}
+        ${t.blockedReason ? `<div style="color:var(--ag-danger)"><strong>Blocked:</strong> ${esc(t.blockedReason)}</div>` : ''}
         <div class="ticket-meta">
           ${t.assignee ? `<span>Assignee: @${esc(t.assignee)}</span>` : ''}
           ${t.estimate ? `<span>Estimate: ${esc(t.estimate)}</span>` : ''}
@@ -967,12 +990,12 @@ function renderDrawer() {
         </div>
         ${t.after?.length ? `<div class="field-desc">Depends on (<code>after</code>): ${t.after.map((d) => `<button type="button" class="btn btn-sm" data-open-ticket="${esc(d)}">${esc(d)}</button>`).join(' ')}</div>` : ''}
         ${t.covers?.length ? `<div class="field-desc">Covers requirements: ${t.covers.map((c) => `<span class="tag">${esc(c)}</span>`).join(' ')}</div>` : ''}
-        ${t.untickedReviewPatches > 0 ? `<div style="color:var(--bmad-warn)"><strong>${t.untickedReviewPatches}</strong> unticked <code>[Review][Patch]</code> item(s)</div>` : ''}
+        ${t.untickedReviewPatches > 0 ? `<div style="color:var(--ag-warn)"><strong>${t.untickedReviewPatches}</strong> unticked <code>[Review][Patch]</code> item(s)</div>` : ''}
       </div>
 
       <div class="split-actions">
-        ${t.planFile?.path ? `<button type="button" class="btn btn-sm" data-open-file="${esc(t.planFile.path)}" data-open-uri="${esc(t.planFile.fileUri ?? '')}">Open plan file</button>` : ''}
-        ${t.leafFile?.path ? `<button type="button" class="btn btn-sm" data-open-file="${esc(t.leafFile.path)}" data-open-uri="${esc(t.leafFile.fileUri ?? '')}">Open ticket file</button>` : ''}
+        ${t.planFile?.path ? `<button type="button" class="btn btn-sm" data-open-file="${esc(t.planFile.path)}" data-open-uri="${esc(t.planFile.fileUri ?? '')}">${icon('file', 'icon-sm')} Open plan file</button>` : ''}
+        ${t.leafFile?.path ? `<button type="button" class="btn btn-sm" data-open-file="${esc(t.leafFile.path)}" data-open-uri="${esc(t.leafFile.fileUri ?? '')}">${icon('file', 'icon-sm')} Open ticket file</button>` : ''}
       </div>
 
       <div style="margin-top:4px">
@@ -1038,6 +1061,7 @@ function render() {
     <header class="topbar">
       <div class="topbar-row">
         <div class="brand-group">
+          <span class="brand-mark">${icon('layers', 'icon-sm')}</span>
           <span class="brand-title">BMAD Board</span>
           ${project.summaries.length > 0 ? `<select class="ws-select" data-quick-init aria-label="Select initiative">
             ${project.summaries.map((s) => `<option value="${esc(s.slug)}" ${s.selected ? 'selected' : ''}>${esc(s.slug)}${s.active ? ' ★' : ''}</option>`).join('')}
@@ -1048,7 +1072,7 @@ function render() {
             <span class="pulse-dot"></span>
             <span>${live.activeCount > 0 ? `${live.activeCount} live` : 'Idle'}</span>
           </button>
-          <button type="button" class="btn btn-sm" data-refresh="1" title="Refresh BMAD files and live activity">↻</button>
+          <button type="button" class="btn btn-icon btn-ghost" data-refresh="1" title="Refresh BMAD files and live activity" aria-label="Refresh">${icon('refresh')}</button>
         </div>
       </div>
       <div class="tablist" role="tablist" aria-label="BMAD Sprint Board views">
@@ -1437,6 +1461,10 @@ function applyHostTheme(ctx) {
   }
   if (ctx.styles?.variables) applyHostStyleVariables(ctx.styles.variables)
   if (ctx.styles?.css?.fonts) applyHostFonts(ctx.styles.css.fonts)
+  if (ctx.safeAreaInsets) {
+    const { top = 0, right = 0, bottom = 0, left = 0 } = ctx.safeAreaInsets
+    document.body.style.padding = `${top}px ${right}px ${bottom}px ${left}px`
+  }
 }
 
 async function boot() {

@@ -155,6 +155,10 @@ function applyHostTheme(ctx) {
   }
   if (ctx.styles?.variables) applyHostStyleVariables(ctx.styles.variables)
   if (ctx.styles?.css?.fonts) applyHostFonts(ctx.styles.css.fonts)
+  if (ctx.safeAreaInsets) {
+    const { top = 0, right = 0, bottom = 0, left = 0 } = ctx.safeAreaInsets
+    document.body.style.padding = `${top}px ${right}px ${bottom}px ${left}px`
+  }
 }
 
 async function boot() {

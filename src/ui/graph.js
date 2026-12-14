@@ -394,7 +394,7 @@ export function renderLiveGraphSvg({
   // Defs: subtle card shadow + crisp arrowheads (no green arrow on grey lines!)
   parts.push(`<defs>
     <filter id="bmad-card-shadow" x="-6%" y="-8%" width="112%" height="124%">
-      <feDropShadow dx="0" dy="2" stdDeviation="3" flood-color="#000000" flood-opacity="0.16" />
+      <feDropShadow dx="0" dy="1.5" stdDeviation="2.5" flood-color="#000000" flood-opacity="0.11" />
     </filter>
     <marker id="arrow-dep" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
       <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="var(--bmad-muted)" />
@@ -427,8 +427,8 @@ export function renderLiveGraphSvg({
     parts.push(`<g class="graph-lane">`)
     parts.push(
       `<rect x="${box.x}" y="${box.y}" width="${box.w}" height="${box.h}" rx="12" `
-      + `fill="color-mix(in srgb, var(--bmad-surface-2) 48%, transparent)" `
-      + `stroke="color-mix(in srgb, var(--bmad-border) 85%, transparent)" stroke-width="1" />`,
+      + `fill="color-mix(in srgb, var(--ag-surface) 75%, transparent)" `
+      + `stroke="var(--ag-border-subtle)" stroke-width="1" />`,
     )
     parts.push('</g>')
   }
