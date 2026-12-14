@@ -422,6 +422,9 @@ test('plugin manifests, hooks.json, skills, and dist/ bundles are valid and in s
 
   assert.ok(fs.existsSync(path.join(ROOT, 'agents', 'bmad-auditor.md')))
 
+  // Verify strict Antigravity v1 plugin validation (0 errors, 0 warnings)
+  execFileSync(process.execPath, [path.join(ROOT, 'scripts', 'validate-plugin.mjs'), '--strict'], { stdio: 'pipe' })
+
   // Verify dist/ has not drifted from src/
   execFileSync(process.execPath, [path.join(ROOT, 'scripts', 'build.mjs'), '--check'], { stdio: 'pipe' })
 })

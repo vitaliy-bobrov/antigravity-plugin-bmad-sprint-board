@@ -1,6 +1,6 @@
 {
   "name": "antigravity-plugin-bmad-sprint-board",
-  "version": "1.1.1",
+  "version": "1.1.2",
   "type": "module",
   "description": "Antigravity plugin for tracking BMAD v7+ projects with MCP Apps (side panel, full-page portfolio, inline cards), live parallel agent execution graph, skills, and configurable lifecycle hooks.",
   "license": "MIT",
@@ -24,6 +24,8 @@
   "scripts": {
     "build": "node scripts/build.mjs",
     "build:check": "node scripts/build.mjs --check",
+    "validate": "node scripts/validate-plugin.mjs",
+    "validate:strict": "node scripts/validate-plugin.mjs --strict",
     "test": "node --test src/**/*.test.js test/*.test.js",
     "test:core": "node --test src/core/*.test.js",
     "install-plugin": "node scripts/install-plugin.mjs"
