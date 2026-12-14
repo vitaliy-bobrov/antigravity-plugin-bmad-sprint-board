@@ -1,0 +1,259 @@
+/**
+ * Persistent plugin settings and workspace registry stored under `${PLUGIN_DATA}`.
+ *
+ * Shared between the MCP server and lifecycle hooks (`hooks.json`). Uses atomic
+ * temp-file + rename writes so concurrent hook invocations never corrupt JSON.
+ */
+
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+
+export const DEFAULT_SETTINGS = Object.freeze({
+  hooks: {
+    trackWorkspaceOnSessionStart: true,
+    liveAgentTelemetry: true,
+    sessionStartBanner: 'gaps-only', // 'off' | 'gaps-only' | 'summary'
+    stopGuardrail: 'off', // 'off' | 'warn' | 'enforce'
+    stopGuardrailChecks: ['B3', 'C1', 'C2', 'L3'],
+  },
+  live: {
+    pollIntervalMs: 2000, // 1000 | 2000 | 5000 | 0
+    staleAgentTimeoutSec: 120,
+    autoSyncModelContext: true,
+  },
+  ui: {
+    defaultAskMode: 'current', // 'current' | 'new' | 'copy'
+    showIgnoredNotes: true,
+    defaultGraphFilter: 'all', // 'all' | 'active' | 'open'
+  },
+  workspaces: {
+    pinned: [],
+    discovered: [],
+    selectedWorkspace: null,
+    selectedInitiativeByWorkspace: {},
+  },
+})
+
+const VALID_BANNERS = new Set(['off', 'gaps-only', 'summary'])
+const VALID_GUARDRAILS = new Set(['off', 'warn', 'enforce'])
+const VALID_ASK_MODES = new Set(['current', 'new', 'copy'])
+const VALID_GRAPH_FILTERS = new Set(['all', 'active', 'open'])
+const VALID_CHECKS = new Set(['REQ', 'B1', 'B3', 'U1', 'U2', 'E2', 'C1', 'C2', 'L2', 'L3', 'L4'])
+
+export function resolveDataDir(explicitDir = null) {
+  if (explicitDir && explicitDir.trim()) return path.resolve(explicitDir.trim())
+  if (process.env.PLUGIN_DATA && process.env.PLUGIN_DATA.trim()) {
+    return path.resolve(process.env.PLUGIN_DATA.trim())
+  }
+  return path.join(os.homedir(), '.gemini', 'antigravity', 'plugin_data', 'bmad-sprint-board')
+}
+
+export function ensureDirSync(dir) {
+  fs.mkdirSync(dir, { recursive: true })
+}
+
+export function atomicWriteJsonSync(filePath, value) {
+  ensureDirSync(path.dirname(filePath))
+  const tmp = `${filePath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`
+  fs.writeFileSync(tmp, `${JSON.stringify(value, null, 2)}\n`, 'utf8')
+  fs.renameSync(tmp, filePath)
+}
+
+export function readJsonSafeSync(filePath) {
+  try {
+    const raw = fs.readFileSync(filePath, 'utf8')
+    const parsed = JSON.parse(raw)
+    return parsed && typeof parsed === 'object' ? parsed : null
+  } catch {
+    return null
+  }
+}
+
+export function normalizeSettings(raw) {
+  const input = raw && typeof raw === 'object' ? raw : {}
+  const hooksIn = input.hooks && typeof input.hooks === 'object' ? input.hooks : {}
+  const liveIn = input.live && typeof input.live === 'object' ? input.live : {}
+  const uiIn = input.ui && typeof input.ui === 'object' ? input.ui : {}
+  const wsIn = input.workspaces && typeof input.workspaces === 'object' ? input.workspaces : {}
+
+  const pollRaw = Number(liveIn.pollIntervalMs)
+  const pollIntervalMs = Number.isFinite(pollRaw) && pollRaw >= 0 && pollRaw <= 60000
+    ? Math.round(pollRaw)
+    : DEFAULT_SETTINGS.live.pollIntervalMs
+
+  const staleRaw = Number(liveIn.staleAgentTimeoutSec)
+  const staleAgentTimeoutSec = Number.isFinite(staleRaw) && staleRaw >= 15 && staleRaw <= 3600
+    ? Math.round(staleRaw)
+    : DEFAULT_SETTINGS.live.staleAgentTimeoutSec
+
+  const checks = Array.isArray(hooksIn.stopGuardrailChecks)
+    ? hooksIn.stopGuardrailChecks.filter((c) => typeof c === 'string' && VALID_CHECKS.has(c))
+    : [...DEFAULT_SETTINGS.hooks.stopGuardrailChecks]
+
+  const pinned = Array.isArray(wsIn.pinned)
+    ? [...new Set(wsIn.pinned.filter((p) => typeof p === 'string' && p.trim()).map((p) => path.resolve(p.trim())))]
+    : []
+
+  const discovered = Array.isArray(wsIn.discovered)
+    ? wsIn.discovered
+        .filter((d) => d && typeof d.path === 'string' && d.path.trim())
+        .map((d) => ({
+          path: path.resolve(d.path.trim()),
+          name: typeof d.name === 'string' && d.name.trim() ? d.name.trim() : path.basename(path.resolve(d.path.trim())),
+          lastSeenAt: typeof d.lastSeenAt === 'string' ? d.lastSeenAt : new Date().toISOString(),
+          bmadVersion: typeof d.bmadVersion === 'string' ? d.bmadVersion : null,
+        }))
+        .slice(0, 30)
+    : []
+
+  const selectedInitMap = {}
+  if (wsIn.selectedInitiativeByWorkspace && typeof wsIn.selectedInitiativeByWorkspace === 'object') {
+    for (const [k, v] of Object.entries(wsIn.selectedInitiativeByWorkspace)) {
+      if (typeof k === 'string' && typeof v === 'string' && v.trim()) {
+        selectedInitMap[path.resolve(k)] = v.trim()
+      }
+    }
+  }
+
+  return {
+    hooks: {
+      trackWorkspaceOnSessionStart: typeof hooksIn.trackWorkspaceOnSessionStart === 'boolean'
+        ? hooksIn.trackWorkspaceOnSessionStart
+        : DEFAULT_SETTINGS.hooks.trackWorkspaceOnSessionStart,
+      liveAgentTelemetry: typeof hooksIn.liveAgentTelemetry === 'boolean'
+        ? hooksIn.liveAgentTelemetry
+        : DEFAULT_SETTINGS.hooks.liveAgentTelemetry,
+      sessionStartBanner: VALID_BANNERS.has(hooksIn.sessionStartBanner)
+        ? hooksIn.sessionStartBanner
+        : DEFAULT_SETTINGS.hooks.sessionStartBanner,
+      stopGuardrail: VALID_GUARDRAILS.has(hooksIn.stopGuardrail)
+        ? hooksIn.stopGuardrail
+        : DEFAULT_SETTINGS.hooks.stopGuardrail,
+      stopGuardrailChecks: checks.length > 0 ? checks : [...DEFAULT_SETTINGS.hooks.stopGuardrailChecks],
+    },
+    live: {
+      pollIntervalMs,
+      staleAgentTimeoutSec,
+      autoSyncModelContext: typeof liveIn.autoSyncModelContext === 'boolean'
+        ? liveIn.autoSyncModelContext
+        : DEFAULT_SETTINGS.live.autoSyncModelContext,
+    },
+    ui: {
+      defaultAskMode: VALID_ASK_MODES.has(uiIn.defaultAskMode)
+        ? uiIn.defaultAskMode
+        : DEFAULT_SETTINGS.ui.defaultAskMode,
+      showIgnoredNotes: typeof uiIn.showIgnoredNotes === 'boolean'
+        ? uiIn.showIgnoredNotes
+        : DEFAULT_SETTINGS.ui.showIgnoredNotes,
+      defaultGraphFilter: VALID_GRAPH_FILTERS.has(uiIn.defaultGraphFilter)
+        ? uiIn.defaultGraphFilter
+        : DEFAULT_SETTINGS.ui.defaultGraphFilter,
+    },
+    workspaces: {
+      pinned,
+      discovered,
+      selectedWorkspace: typeof wsIn.selectedWorkspace === 'string' && wsIn.selectedWorkspace.trim()
+        ? path.resolve(wsIn.selectedWorkspace.trim())
+        : null,
+      selectedInitiativeByWorkspace: selectedInitMap,
+    },
+  }
+}
+
+export function settingsPath(dataDir) {
+  return path.join(resolveDataDir(dataDir), 'settings.json')
+}
+
+export function loadSettings(dataDir) {
+  return normalizeSettings(readJsonSafeSync(settingsPath(dataDir)))
+}
+
+export function saveSettings(dataDir, settings) {
+  const normalized = normalizeSettings(settings)
+  atomicWriteJsonSync(settingsPath(dataDir), normalized)
+  return normalized
+}
+
+export function updateSettings(dataDir, patch) {
+  const current = loadSettings(dataDir)
+  const p = patch && typeof patch === 'object' ? patch : {}
+  const merged = {
+    hooks: { ...current.hooks, ...(p.hooks ?? {}) },
+    live: { ...current.live, ...(p.live ?? {}) },
+    ui: { ...current.ui, ...(p.ui ?? {}) },
+    workspaces: {
+      ...current.workspaces,
+      ...(p.workspaces ?? {}),
+      selectedInitiativeByWorkspace: {
+        ...current.workspaces.selectedInitiativeByWorkspace,
+        ...(p.workspaces?.selectedInitiativeByWorkspace ?? {}),
+      },
+    },
+  }
+  return saveSettings(dataDir, merged)
+}
+
+export function recordWorkspace(dataDir, workspacePath, { bmadVersion = null, selectIfEmpty = false, pin = false } = {}) {
+  if (!workspacePath || typeof workspacePath !== 'string') return loadSettings(dataDir)
+  const resolved = path.resolve(workspacePath)
+  const current = loadSettings(dataDir)
+  const now = new Date().toISOString()
+
+  const existing = current.workspaces.discovered.find((w) => w.path === resolved)
+  const rest = current.workspaces.discovered.filter((w) => w.path !== resolved)
+  const updatedEntry = {
+    path: resolved,
+    name: path.basename(resolved),
+    lastSeenAt: now,
+    bmadVersion: bmadVersion ?? existing?.bmadVersion ?? null,
+  }
+  current.workspaces.discovered = [updatedEntry, ...rest].slice(0, 30)
+
+  if (pin && !current.workspaces.pinned.includes(resolved)) {
+    current.workspaces.pinned = [resolved, ...current.workspaces.pinned]
+  }
+  if (selectIfEmpty && !current.workspaces.selectedWorkspace) {
+    current.workspaces.selectedWorkspace = resolved
+  }
+
+  return saveSettings(dataDir, current)
+}
+
+export function removeWorkspace(dataDir, workspacePath) {
+  const resolved = path.resolve(workspacePath)
+  const current = loadSettings(dataDir)
+  current.workspaces.pinned = current.workspaces.pinned.filter((p) => p !== resolved)
+  current.workspaces.discovered = current.workspaces.discovered.filter((d) => d.path !== resolved)
+  if (current.workspaces.selectedWorkspace === resolved) {
+    current.workspaces.selectedWorkspace = current.workspaces.pinned[0] ?? current.workspaces.discovered[0]?.path ?? null
+  }
+  return saveSettings(dataDir, current)
+}
+
+export function listKnownWorkspaces(settings) {
+  const seen = new Map()
+  for (const p of settings.workspaces.pinned) {
+    seen.set(p, {
+      path: p,
+      name: path.basename(p),
+      pinned: true,
+      lastSeenAt: null,
+      bmadVersion: null,
+    })
+  }
+  for (const d of settings.workspaces.discovered) {
+    const prev = seen.get(d.path)
+    seen.set(d.path, {
+      path: d.path,
+      name: d.name || path.basename(d.path),
+      pinned: prev?.pinned ?? false,
+      lastSeenAt: d.lastSeenAt,
+      bmadVersion: d.bmadVersion ?? prev?.bmadVersion ?? null,
+    })
+  }
+  return [...seen.values()].sort((a, b) => {
+    if (a.pinned !== b.pinned) return a.pinned ? -1 : 1
+    return String(b.lastSeenAt ?? '').localeCompare(String(a.lastSeenAt ?? ''))
+  })
+}

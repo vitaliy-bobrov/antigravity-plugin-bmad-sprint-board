@@ -1,0 +1,1207 @@
+/**
+ * BMAD Sprint Board — Interactive Antigravity MCP App (Side Panel + Global Full-Page).
+ *
+ * Uses @modelcontextprotocol/ext-apps (`App`) over postMessage JSON-RPC.
+ * Zero LLM tokens for all navigation, polling, filtering, file preview, and settings.
+ */
+
+import {
+  App,
+  applyDocumentTheme,
+  applyHostFonts,
+  applyHostStyleVariables,
+} from '@modelcontextprotocol/ext-apps'
+import { renderLiveGraphSvg } from './graph.js'
+
+const TABS = [
+  { id: 'status', label: 'Status' },
+  { id: 'live', label: 'Live Graph' },
+  { id: 'kanban', label: 'Kanban' },
+  { id: 'requirements', label: 'Requirements' },
+  { id: 'epics', label: 'Epics' },
+  { id: 'initiatives', label: 'Initiatives' },
+  { id: 'settings', label: 'Settings' },
+]
+
+const STATUS_TONE = {
+  done: 'success',
+  dropped: 'neutral',
+  'in-progress': 'info',
+  review: 'purple',
+  blocked: 'error',
+  backlog: 'neutral',
+  unknown: 'warn',
+}
+
+const GUARDRAIL_CHECKS = ['REQ', 'B1', 'B3', 'U1', 'U2', 'E2', 'C1', 'C2', 'L2', 'L3', 'L4']
+
+function esc(str) {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
+}
+
+function relativeAge(sec) {
+  if (!Number.isFinite(sec) || sec < 3) return 'just now'
+  if (sec < 60) return `${sec}s ago`
+  const m = Math.floor(sec / 60)
+  if (m < 60) return `${m}m ago`
+  return `${Math.floor(m / 60)}h ago`
+}
+
+async function copyText(text) {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text)
+      return true
+    }
+  } catch {
+    // Fallback below
+  }
+  try {
+    const ta = document.createElement('textarea')
+    ta.value = text
+    ta.style.position = 'fixed'
+    ta.style.opacity = '0'
+    document.body.appendChild(ta)
+    ta.select()
+    const ok = document.execCommand('copy')
+    ta.remove()
+    return ok
+  } catch {
+    return false
+  }
+}
+
+const state = {
+  snapshot: null,
+  tab: 'status',
+  foldedLanes: new Set(['done', 'dropped']),
+  kanbanEpic: 'all',
+  kanbanType: 'all',
+  kanbanOnlyLive: false,
+  kanbanOnlyHitl: false,
+  graphFilter: 'all',
+  graphZoom: 1,
+  livePaused: false,
+  selectedTicket: null,
+  filePreview: null,
+  toast: null,
+  toastTimer: null,
+  pollTimer: null,
+  pollInFlight: false,
+  hostSupportsMessage: true,
+  hostSupportsContext: true,
+  addWsDraft: '',
+  loading: true,
+  error: null,
+}
+
+const app = new App({ name: 'BMAD Sprint Board', version: '1.0.0' })
+
+function showToast(msg) {
+  state.toast = msg
+  clearTimeout(state.toastTimer)
+  render()
+  state.toastTimer = setTimeout(() => {
+    state.toast = null
+    render()
+  }, 2400)
+}
+
+function applySnapshot(snap) {
+  if (!snap || typeof snap !== 'object') return
+  const firstLoad = !state.snapshot
+  state.snapshot = snap
+  state.loading = false
+  state.error = null
+  if (snap.view && TABS.some((t) => t.id === snap.view)) {
+    state.tab = snap.view
+  }
+  if (firstLoad && snap.settings?.ui?.defaultGraphFilter) {
+    state.graphFilter = snap.settings.ui.defaultGraphFilter
+  }
+  schedulePoll()
+  render()
+}
+
+function schedulePoll() {
+  clearInterval(state.pollTimer)
+  const interval = state.snapshot?.settings?.live?.pollIntervalMs ?? 2000
+  if (state.livePaused || !interval || interval <= 0 || window.__BMAD_DEMO_DATA__) return
+  state.pollTimer = setInterval(() => {
+    if (document.visibilityState === 'hidden') return
+    void pollNow({ quiet: true })
+  }, Math.max(1000, interval))
+}
+
+async function callAppTool(name, args = {}) {
+  if (window.__BMAD_DEMO_DATA__) {
+    return { structuredContent: state.snapshot }
+  }
+  return app.callServerTool({ name, arguments: args })
+}
+
+async function pollNow({ quiet = false } = {}) {
+  if (state.pollInFlight) return
+  state.pollInFlight = true
+  try {
+    const ws = state.snapshot?.project?.workspacePath ?? undefined
+    const init = state.snapshot?.project?.selectedInitiative ?? undefined
+    const res = await callAppTool('bmad_ui_poll', {
+      workspacePath: ws,
+      initiative: init,
+      includePortfolio: state.tab === 'initiatives' || state.tab === 'settings',
+    })
+    if (res?.structuredContent) {
+      state.snapshot = {
+        ...state.snapshot,
+        ...res.structuredContent,
+        portfolio: res.structuredContent.portfolio?.length
+          ? res.structuredContent.portfolio
+          : (state.snapshot?.portfolio ?? []),
+      }
+      state.loading = false
+      state.error = null
+      render()
+    }
+  } catch (err) {
+    if (!quiet) {
+      state.error = err instanceof Error ? err.message : String(err)
+      render()
+    }
+  } finally {
+    state.pollInFlight = false
+  }
+}
+
+async function sendPrompt(prompt, mode = null) {
+  const effectiveMode = mode ?? state.snapshot?.settings?.ui?.defaultAskMode ?? 'current'
+  if (effectiveMode === 'copy') {
+    const ok = await copyText(prompt)
+    showToast(ok ? 'Prompt copied to clipboard' : 'Copy failed')
+    return
+  }
+
+  if (window.__BMAD_DEMO_DATA__) {
+    showToast(effectiveMode === 'new' ? 'Demo: would open new background chat' : 'Demo: would send to current chat')
+    return
+  }
+
+  try {
+    const params = {
+      role: 'user',
+      content: [{ type: 'text', text: prompt }],
+    }
+    if (effectiveMode === 'new') {
+      params._meta = { 'com.google.antigravity/message': { target: 'new' } }
+    }
+    await app.sendMessage(params)
+    showToast(effectiveMode === 'new' ? 'Started new background conversation' : 'Sent prompt to chat')
+  } catch {
+    // Global full-page view omits conversation-only `message`; fall back to copy
+    const ok = await copyText(prompt)
+    showToast(ok ? 'Copied prompt (open in side panel to send directly)' : 'Could not send message')
+  }
+}
+
+async function syncModelContext(text) {
+  if (!state.snapshot?.settings?.live?.autoSyncModelContext) return
+  if (window.__BMAD_DEMO_DATA__ || !state.hostSupportsContext) return
+  try {
+    await app.updateModelContext({ content: [{ type: 'text', text }] })
+  } catch {
+    state.hostSupportsContext = false
+  }
+}
+
+async function openWorkspaceFile(fileInfo) {
+  if (!fileInfo?.path) return
+  // 1. Try native Antigravity side-panel file viewer
+  if (!window.__BMAD_DEMO_DATA__ && fileInfo.fileUri) {
+    try {
+      await app.request(
+        {
+          method: 'com.google.antigravity/toggle-aux-pane',
+          params: { tabType: 'fileView', uri: fileInfo.fileUri },
+        },
+        // Pass through raw response without strict zod schema rejection
+        { parse: (x) => x },
+      )
+      showToast(`Opened ${fileInfo.path.split('/').pop()}`)
+      return
+    } catch {
+      // Fall back to in-app read-only file preview drawer (e.g., global view or non-Antigravity host)
+    }
+  }
+
+  // 2. Fallback: in-app read-only preview drawer
+  if (window.__BMAD_DEMO_DATA__) {
+    state.filePreview = {
+      path: fileInfo.path,
+      content: `# Preview of ${fileInfo.path}\n\n(Read-only file preview available when connected to the BMAD MCP server.)`,
+      truncated: false,
+    }
+    render()
+    return
+  }
+
+  try {
+    const res = await callAppTool('bmad_ui_read_file_preview', {
+      workspacePath: state.snapshot?.project?.workspacePath,
+      filePath: fileInfo.path,
+    })
+    if (res?.structuredContent) {
+      state.filePreview = res.structuredContent
+      render()
+    }
+  } catch (err) {
+    showToast(`Cannot preview file: ${err instanceof Error ? err.message : err}`)
+  }
+}
+
+function getAllTickets(init) {
+  return (init?.epics ?? []).flatMap((e) => e.tickets ?? [])
+}
+
+function findTicket(ref) {
+  return getAllTickets(state.snapshot?.selectedInitiative).find((t) => t.ref === ref) ?? null
+}
+
+function renderSplitAskButtons(prompt, primaryLabel = 'Ask') {
+  const def = state.snapshot?.settings?.ui?.defaultAskMode ?? 'current'
+  const defLabel = def === 'new' ? 'New chat' : def === 'copy' ? 'Copy' : primaryLabel
+  const encoded = esc(prompt)
+  return `<span class="split-actions">
+    <button type="button" class="btn btn-primary btn-sm" data-ask-mode="${esc(def)}" data-prompt="${encoded}">${esc(defLabel)}</button>
+    ${def !== 'current' ? `<button type="button" class="btn btn-sm" data-ask-mode="current" data-prompt="${encoded}" title="Send to current conversation">Chat</button>` : ''}
+    ${def !== 'new' ? `<button type="button" class="btn btn-sm" data-ask-mode="new" data-prompt="${encoded}" title="Start a new background conversation in this project">New chat</button>` : ''}
+    ${def !== 'copy' ? `<button type="button" class="btn btn-sm" data-ask-mode="copy" data-prompt="${encoded}" title="Copy prompt to clipboard">Copy</button>` : ''}
+  </span>`
+}
+
+function renderTicketCard(ticket, liveByTicket) {
+  const liveAgents = liveByTicket[ticket.ref] ?? []
+  const isLive = liveAgents.length > 0
+  const tone = STATUS_TONE[ticket.status] ?? 'neutral'
+  const metaParts = []
+  if (ticket.blockedReason) {
+    metaParts.push(`<span style="color:var(--bmad-error);font-weight:600">Blocked: ${esc(ticket.blockedReason)}</span>`)
+  } else {
+    if (ticket.assignee) metaParts.push(`@${esc(ticket.assignee)}`)
+    if (ticket.estimate) metaParts.push(`est: ${esc(ticket.estimate)}`)
+    if (ticket.risk) metaParts.push(`risk: ${esc(ticket.risk)}`)
+    if (ticket.after?.length) metaParts.push(`after: ${esc(ticket.after.join(', '))}`)
+  }
+  if (ticket.untickedReviewPatches > 0) {
+    metaParts.push(`<span style="color:var(--bmad-warn)">${ticket.untickedReviewPatches} unticked review patch(es)</span>`)
+  }
+
+  return `<button type="button" class="ticket-card" data-open-ticket="${esc(ticket.ref)}" data-live="${isLive}">
+    <div class="ticket-top">
+      <span class="ticket-ref">${esc(ticket.ref)}</span>
+      <span class="tag" data-tone="${tone}">${esc(ticket.status)}</span>
+      <span class="tag">${esc(ticket.type)}</span>
+      ${ticket.hitl ? '<span class="tag" data-tone="warn">HITL</span>' : ''}
+      ${isLive ? `<span class="tag" data-tone="${liveAgents.length > 1 ? 'solid-error' : 'success'}">● ${liveAgents.length} live</span>` : ''}
+    </div>
+    <div class="ticket-title">${esc(ticket.title)}</div>
+    ${metaParts.length > 0 ? `<div class="ticket-meta">${metaParts.join(' · ')}</div>` : ''}
+  </button>`
+}
+
+function renderStatusView(init, live, settings) {
+  if (!init) {
+    return `<div class="empty-box">
+      <strong>No initiatives found in this BMAD v7 project.</strong>
+      <span class="field-desc">Check <code>_bmad/config.toml</code> or switch workspaces in the header.</span>
+    </div>`
+  }
+
+  const h = init.health
+  const r = h.requirements
+  const reqPctCov = r.total > 0 ? Math.round((r.covered / r.total) * 100) : 0
+  const reqPctPart = r.total > 0 ? Math.round((r.partial / r.total) * 100) : 0
+  const activeAgents = live.agents.filter((a) => a.active)
+
+  const lanesHtml = init.lanes.map((lane) => {
+    const folded = state.foldedLanes.has(lane.status)
+    const tickets = lane.ticketRefs.map((ref) => findTicket(ref)).filter(Boolean)
+    const tone = STATUS_TONE[lane.status] ?? 'neutral'
+    return `<div class="lane">
+      <button type="button" class="lane-toggle" data-toggle-lane="${esc(lane.status)}" aria-expanded="${!folded}">
+        <span style="width:8px;font-size:10px;color:var(--bmad-muted)">${folded ? '▸' : '▾'}</span>
+        <span class="tag" data-tone="${tone}">${esc(lane.status)}</span>
+        <span style="font-size:12px;font-weight:600;flex:1">${lane.count} ticket${lane.count === 1 ? '' : 's'}</span>
+      </button>
+      ${folded ? '' : `<div class="lane-body">${tickets.map((t) => renderTicketCard(t, live.activeByTicket)).join('')}</div>`}
+    </div>`
+  }).join('')
+
+  const actionableGaps = init.gaps.filter((g) => g.bucket !== 'note')
+  const gapsHtml = actionableGaps.length === 0
+    ? '<div class="card"><span class="field-desc">No unfinished debts or store contradictions detected.</span></div>'
+    : actionableGaps.map((g) => {
+        const sevTone = g.severity === 'high' ? 'solid-error' : g.severity === 'medium' ? 'warn' : 'neutral'
+        const bucketLabel = g.bucket === 'contradiction' ? 'Does not add up' : 'Unfinished'
+        return `<div class="card">
+          <div class="ticket-top">
+            <span class="ticket-ref">${esc(g.id)}</span>
+            <strong style="font-size:12.5px;flex:1">${esc(g.title)}</strong>
+            <span class="tag" data-tone="${sevTone}">${esc(g.severity)}</span>
+            <span class="tag">${esc(bucketLabel)} (${g.items})</span>
+          </div>
+          <div class="field-desc">${esc(g.evidence)}</div>
+          ${g.action?.payload ? `<div>${renderSplitAskButtons(g.action.payload, 'Ask agent')}</div>` : ''}
+        </div>`
+      }).join('')
+
+  const notesLine = settings.ui.showIgnoredNotes && init.notes.length > 0
+    ? `<div class="footnote">${init.notes.map((n) => `${n.items} ${esc(n.title)}`).join(' · ')}</div>`
+    : ''
+
+  return `
+    ${live.warnings.length > 0 ? `<div class="warning-banner">
+      <strong>Live Parallel Agent Warning</strong>
+      ${live.warnings.map((w) => `<div>${esc(w.message)}</div>`).join('')}
+    </div>` : ''}
+
+    <div class="health-grid">
+      <div class="stat-card" data-tone="${h.unfinished > 0 ? 'warn' : 'success'}">
+        <div class="stat-val">${h.unfinished}</div>
+        <div class="stat-label">Unfinished</div>
+      </div>
+      <div class="stat-card" data-tone="${h.contradictions > 0 ? 'error' : 'success'}">
+        <div class="stat-val">${h.contradictions}</div>
+        <div class="stat-label">Does not add up</div>
+      </div>
+      <div class="stat-card" data-tone="info">
+        <div class="stat-val">${init.counts.settled}/${init.counts.tickets}</div>
+        <div class="stat-label">Tickets settled</div>
+      </div>
+      <div class="stat-card" data-tone="${activeAgents.length > 0 ? 'success' : 'neutral'}">
+        <div class="stat-val">${activeAgents.length}</div>
+        <div class="stat-label">Active agents${live.parallelCount > 0 ? ` (${live.parallelCount} parallel)` : ''}</div>
+      </div>
+    </div>
+
+    ${init.next ? `<div class="next-banner">
+      <div style="min-width:0">
+        <div class="next-kicker">Next recommended step · ${esc(init.next.kind)}</div>
+        <div class="next-title">${esc(init.next.label)}</div>
+      </div>
+      <div>${renderSplitAskButtons(init.next.prompt, 'Ask agent')}</div>
+    </div>` : ''}
+
+    ${r.total > 0 ? `<div class="card">
+      <div class="section-head">
+        <span>Requirements (${r.total})</span>
+        <span>${r.covered} covered · ${r.partial} partial · ${r.uncovered} uncovered</span>
+      </div>
+      <div class="progress-track" role="img" aria-label="${r.covered} covered, ${r.partial} partial, ${r.uncovered} uncovered">
+        <span class="progress-fill" data-tone="success" style="width:${reqPctCov}%"></span>
+        <span class="progress-fill" data-tone="info" style="width:${reqPctPart}%"></span>
+      </div>
+    </div>` : ''}
+
+    ${activeAgents.length > 0 ? `<div class="card">
+      <div class="section-head">
+        <span>Working right now in Antigravity</span>
+        <button type="button" class="btn btn-sm btn-ghost" data-jump-tab="live">Open Live Graph →</button>
+      </div>
+      ${activeAgents.map((ag) => `<div class="agent-row" data-active="true">
+        <div class="ticket-top">
+          <span class="tag" data-tone="success">● ${esc(ag.status)}</span>
+          <span class="tag" data-tone="purple">${esc(ag.kind)}</span>
+          <strong style="font-size:12px">${esc(ag.name)}</strong>
+          ${ag.ticketRefs.length > 0 ? ag.ticketRefs.map((ref) => `<button type="button" class="btn btn-sm" data-open-ticket="${esc(ref)}">${esc(ref)}</button>`).join('') : ''}
+        </div>
+        ${ag.currentTool ? `<div class="field-desc"><code>${esc(ag.currentTool)}</code> ${esc(ag.currentTarget ?? '')}</div>` : ''}
+      </div>`).join('')}
+    </div>` : ''}
+
+    <div class="section-head"><span>Status Lanes</span><span>${init.counts.epics} epic(s)</span></div>
+    ${lanesHtml}
+
+    <div class="section-head"><span>Gaps (${actionableGaps.length})</span></div>
+    ${gapsHtml}
+    ${notesLine}
+  `
+}
+
+function renderLiveGraphView(init, live) {
+  const svg = renderLiveGraphSvg({
+    initiative: init,
+    live,
+    filter: state.graphFilter,
+    zoom: state.graphZoom,
+    selectedTicketRef: state.selectedTicket?.ref ?? null,
+  })
+
+  const agentsHtml = live.agents.length === 0
+    ? `<div class="field-desc">No live Antigravity agent sessions detected yet for this workspace. Start a chat, subagent, or <code>/swarm</code> in this project and this graph will light up automatically via plugin hooks.</div>`
+    : live.agents.map((ag) => `<div class="agent-row" data-active="${ag.active}" data-status="${esc(ag.status)}">
+        <div class="ticket-top">
+          <span class="tag" data-tone="${ag.status === 'error' ? 'error' : ag.active ? 'success' : 'neutral'}">${ag.active ? '● ' : ''}${esc(ag.status)}</span>
+          <span class="tag" data-tone="${ag.kind === 'swarm' ? 'purple' : ag.kind === 'subagent' ? 'info' : 'neutral'}">${esc(ag.kind)}</span>
+          <strong style="font-size:12px;flex:1;overflow:hidden;text-overflow:ellipsis">${esc(ag.name)}</strong>
+          <span class="field-desc">${relativeAge(ag.ageSec)}</span>
+        </div>
+        ${ag.currentTool ? `<div class="field-desc">Tool: <code>${esc(ag.currentTool)}</code> ${esc(ag.currentTarget ?? '')}</div>` : ''}
+        ${ag.ticketRefs.length > 0 ? `<div class="ticket-top" style="margin-top:2px">
+          <span class="field-desc">Tickets:</span>
+          ${ag.ticketRefs.map((ref) => `<button type="button" class="btn btn-sm" data-open-ticket="${esc(ref)}">${esc(ref)}</button>`).join('')}
+        </div>` : ''}
+        ${ag.lastError ? `<div class="field-desc" style="color:var(--bmad-error)">${esc(ag.lastError)}</div>` : ''}
+      </div>`).join('')
+
+  const feedHtml = live.events.slice(0, 12).map((ev) => `<div class="field-desc" style="padding:3px 0;border-bottom:1px solid color-mix(in srgb, var(--bmad-border) 45%, transparent)">
+    <strong>${esc(ev.agentName)}</strong> · ${esc(ev.event)}${ev.tool ? ` <code>${esc(ev.tool)}</code>` : ''}${ev.target ? ` — ${esc(String(ev.target).slice(0, 48))}` : ''}
+  </div>`).join('')
+
+  return `
+    ${live.warnings.length > 0 ? `<div class="warning-banner">
+      <strong>Live Execution Alerts (${live.warnings.length})</strong>
+      ${live.warnings.map((w) => `<div>• ${esc(w.message)}</div>`).join('')}
+    </div>` : ''}
+
+    <div class="graph-toolbar">
+      <div class="split-actions">
+        ${['all', 'open', 'active'].map((f) => `<button type="button" class="btn btn-sm ${state.graphFilter === f ? 'btn-primary' : ''}" data-graph-filter="${f}">${f === 'all' ? 'All Tickets' : f === 'open' ? 'Open Only' : 'Active & Neighbors'}</button>`).join('')}
+      </div>
+      <div class="split-actions">
+        <button type="button" class="btn btn-sm" data-graph-zoom="-0.15" aria-label="Zoom out">−</button>
+        <span class="field-desc" style="min-width:38px;text-align:center">${Math.round(state.graphZoom * 100)}%</span>
+        <button type="button" class="btn btn-sm" data-graph-zoom="0.15" aria-label="Zoom in">+</button>
+        <button type="button" class="btn btn-sm" data-graph-zoom="reset">Reset</button>
+        <button type="button" class="btn btn-sm" data-toggle-pause="1">${state.livePaused ? 'Resume live' : 'Pause live'}</button>
+      </div>
+    </div>
+
+    <div class="graph-layout">
+      <div class="graph-stage" tabindex="0" aria-label="Interactive ticket and live agent execution graph">
+        ${svg}
+      </div>
+      <div style="display:flex;flex-direction:column;gap:10px;min-width:0">
+        <div class="card">
+          <div class="section-head">
+            <span>Antigravity Agents</span>
+            <span>${live.activeCount} active / ${live.totalTracked} tracked</span>
+          </div>
+          ${agentsHtml}
+        </div>
+        <div class="card">
+          <div class="section-head"><span>Recent Activity Pulse</span></div>
+          ${feedHtml || '<div class="field-desc">Waiting for tool/turn hook events…</div>'}
+        </div>
+      </div>
+    </div>
+  `
+}
+
+function renderKanbanView(init, live) {
+  if (!init) return '<div class="empty-box">No initiative selected.</div>'
+  const allTickets = getAllTickets(init)
+  const types = [...new Set(allTickets.map((t) => t.type))].sort()
+  const filtered = allTickets.filter((t) => {
+    if (state.kanbanEpic !== 'all' && t.epicSlug !== state.kanbanEpic) return false
+    if (state.kanbanType !== 'all' && t.type !== state.kanbanType) return false
+    if (state.kanbanOnlyLive && !(live.activeByTicket[t.ref]?.length > 0)) return false
+    if (state.kanbanOnlyHitl && !t.hitl) return false
+    return true
+  })
+
+  const statusOrder = ['backlog', 'in-progress', 'review', 'blocked', 'unknown', 'done', 'dropped']
+  const cols = statusOrder.map((st) => ({
+    status: st,
+    tickets: filtered.filter((t) => t.status === st),
+  })).filter((c) => c.tickets.length > 0 || ['backlog', 'in-progress', 'review', 'done'].includes(c.status))
+
+  return `<div class="kanban-wrap">
+    <div class="kanban-filters">
+      <select class="select-input" data-kanban-epic aria-label="Filter by epic">
+        <option value="all">All Epics (${init.epics.length})</option>
+        ${init.epics.map((e) => `<option value="${esc(e.slug)}" ${state.kanbanEpic === e.slug ? 'selected' : ''}>${esc(e.title)}</option>`).join('')}
+      </select>
+      <select class="select-input" data-kanban-type aria-label="Filter by ticket type">
+        <option value="all">All Types</option>
+        ${types.map((tp) => `<option value="${esc(tp)}" ${state.kanbanType === tp ? 'selected' : ''}>${esc(tp)}</option>`).join('')}
+      </select>
+      <label class="btn btn-sm"><input type="checkbox" data-kanban-live ${state.kanbanOnlyLive ? 'checked' : ''} /> Active only</label>
+      <label class="btn btn-sm"><input type="checkbox" data-kanban-hitl ${state.kanbanOnlyHitl ? 'checked' : ''} /> HITL only</label>
+    </div>
+    <div class="kanban-cols">
+      ${cols.map((col) => `<div class="kanban-col">
+        <div class="section-head">
+          <span class="tag" data-tone="${STATUS_TONE[col.status] ?? 'neutral'}">${esc(col.status)}</span>
+          <span>${col.tickets.length}</span>
+        </div>
+        ${col.tickets.length === 0
+          ? '<div class="field-desc" style="padding:8px 2px">Empty</div>'
+          : col.tickets.map((t) => renderTicketCard(t, live.activeByTicket)).join('')}
+      </div>`).join('')}
+    </div>
+  </div>`
+}
+
+function renderRequirementsView(init, live) {
+  if (!init) return '<div class="empty-box">No initiative selected.</div>'
+  if (init.requirements.length === 0) {
+    return '<div class="empty-box">No requirements declared under <code>## Requirements</code> in this initiative or its epics.</div>'
+  }
+  return `<div tabindex="0" role="region" aria-label="Requirements traceability matrix" class="table-wrapper">
+    <table class="req-table">
+      <thead>
+        <tr>
+          <th scope="col">ID</th>
+          <th scope="col">State</th>
+          <th scope="col">Requirement</th>
+          <th scope="col">Covered By</th>
+        </tr>
+      </thead>
+      <tbody>
+        ${init.requirements.map((req) => {
+          const tone = req.state === 'covered' ? 'success' : req.state === 'partial' ? 'info' : 'error'
+          const coverChips = req.coveredBy.length === 0
+            ? '<span class="tag" data-tone="error">uncovered</span>'
+            : req.coveredBy.map((c) => {
+                const isLive = !c.container && (live.activeByTicket[c.ref]?.length ?? 0) > 0
+                return c.container
+                  ? `<span class="tag" data-tone="${STATUS_TONE[c.status] ?? 'neutral'}">epic: ${esc(c.ref)}</span>`
+                  : `<button type="button" class="btn btn-sm" data-open-ticket="${esc(c.ref)}">${esc(c.ref)} (${esc(c.status)})${isLive ? ' ●' : ''}</button>`
+              }).join(' ')
+          return `<tr>
+            <th scope="row">${esc(req.id)}</th>
+            <td><span class="tag" data-tone="${tone}">${esc(req.state)}</span></td>
+            <td>${req.source ? `<strong>${esc(req.source)}:</strong> ` : ''}${esc(req.text)}</td>
+            <td><div class="ticket-top">${coverChips}</div></td>
+          </tr>`
+        }).join('')}
+      </tbody>
+    </table>
+  </div>`
+}
+
+function renderEpicsView(init, live) {
+  if (!init || init.epics.length === 0) {
+    return '<div class="empty-box">No epics listed in this initiative\'s ticket index.</div>'
+  }
+  return init.epics.map((epic) => {
+    const pct = epic.counts.total > 0 ? Math.round((epic.counts.settled / epic.counts.total) * 100) : 0
+    return `<div class="card">
+      <div class="topbar-row">
+        <div class="ticket-top">
+          <strong style="font-size:13px">${esc(epic.title)}</strong>
+          <span class="tag" data-tone="${STATUS_TONE[epic.status] ?? 'neutral'}">${esc(epic.status ?? 'unstarted')}</span>
+          <span class="field-desc">${epic.counts.settled}/${epic.counts.total} settled</span>
+        </div>
+        ${epic.epicFile?.path ? `<button type="button" class="btn btn-sm" data-open-file="${esc(epic.epicFile.path)}" data-open-uri="${esc(epic.epicFile.fileUri ?? '')}">Open epic</button>` : ''}
+      </div>
+      <div class="progress-track"><span class="progress-fill" data-tone="success" style="width:${pct}%"></span></div>
+      ${epic.tickets.length === 0
+        ? `<div class="field-desc">No stories listed yet. ${renderSplitAskButtons(`/bmad-agent-po Plan epic ${epic.slug} ("${epic.title}").`, 'Plan stories')}</div>`
+        : `<div style="display:flex;flex-direction:column;gap:6px">${epic.tickets.map((t) => renderTicketCard(t, live.activeByTicket)).join('')}</div>`}
+    </div>`
+  }).join('')
+}
+
+function renderInitiativesView(project, portfolio) {
+  const initCards = project.summaries.length === 0
+    ? '<div class="empty-box">No BMAD v7 initiatives found in the selected workspace.</div>'
+    : project.summaries.map((s) => `<div class="card" style="${s.selected ? 'border-color:var(--bmad-brand)' : ''}">
+        <div class="topbar-row">
+          <div class="ticket-top">
+            <strong>${esc(s.title)}</strong>
+            <span class="ticket-ref">${esc(s.slug)}</span>
+            ${s.program ? `<span class="tag" data-tone="purple">program: ${esc(s.program)}</span>` : ''}
+            ${s.active ? '<span class="tag" data-tone="info">BMAD active</span>' : ''}
+            ${s.selected ? '<span class="tag" data-tone="success">Viewing</span>' : ''}
+          </div>
+          ${s.selected ? '' : `<button type="button" class="btn btn-sm btn-primary" data-select-initiative="${esc(s.slug)}">Inspect</button>`}
+        </div>
+        <div class="ticket-meta">
+          <span>${s.settled}/${s.tickets} tickets settled</span>
+          <span>${s.epics} epic(s)</span>
+          <span>${s.unfinished} unfinished</span>
+          <span>${s.contradictions} contradictions</span>
+        </div>
+      </div>`).join('')
+
+  const portfolioHtml = portfolio.length === 0 ? '' : `
+    <div class="section-head" style="margin-top:8px"><span>BMAD Workspaces Portfolio (${portfolio.length})</span></div>
+    ${portfolio.map((p) => `<div class="card" style="${p.selected ? 'border-color:var(--bmad-brand)' : ''}">
+      <div class="topbar-row">
+        <div class="ticket-top">
+          <strong>${esc(p.name)}</strong>
+          <span class="tag" data-tone="${p.version === 'v7' ? 'success' : 'warn'}">${esc(p.version)}</span>
+          ${p.activeAgents > 0 ? `<span class="tag" data-tone="success">● ${p.activeAgents} active agent(s)</span>` : ''}
+          ${p.selected ? '<span class="tag" data-tone="info">Selected</span>' : ''}
+        </div>
+        <div class="split-actions">
+          ${p.selected ? '' : `<button type="button" class="btn btn-sm btn-primary" data-select-workspace="${esc(p.path)}">Open</button>`}
+          <button type="button" class="btn btn-sm btn-ghost" data-remove-workspace="${esc(p.path)}" title="Remove from saved list">✕</button>
+        </div>
+      </div>
+      <div class="field-desc"><code>${esc(p.path)}</code></div>
+      ${p.version === 'v7' ? `<div class="ticket-meta">
+        <span>${p.initiativesCount} initiative(s)</span>
+        <span>${p.settled}/${p.tickets} settled</span>
+        <span>${p.unfinished} unfinished</span>
+        <span>${p.contradictions} contradictions</span>
+      </div>` : ''}
+    </div>`).join('')}
+  `
+
+  return `
+    <div class="section-head"><span>Initiatives in ${esc(project.workspaceName ?? 'workspace')} (local view — never modifies BMAD active_initiative)</span></div>
+    ${initCards}
+    ${portfolioHtml}
+  `
+}
+
+function renderSettingsView(settings) {
+  const h = settings.hooks
+  const l = settings.live
+  const u = settings.ui
+  return `<div class="settings-grid">
+    <div class="card">
+      <div class="section-head"><span>Lifecycle Hooks & Guardrails</span></div>
+      <div class="field-row">
+        <div>
+          <strong>Auto-discover BMAD workspaces</strong>
+          <div class="field-desc">Register workspaces automatically on <code>SessionStart</code>.</div>
+        </div>
+        <input type="checkbox" data-setting="hooks.trackWorkspaceOnSessionStart" ${h.trackWorkspaceOnSessionStart ? 'checked' : ''} />
+      </div>
+      <div class="field-row">
+        <div>
+          <strong>Live agent & parallel telemetry</strong>
+          <div class="field-desc">Track active agents, subagents, and <code>/swarm</code> workers for the Live Graph.</div>
+        </div>
+        <input type="checkbox" data-setting="hooks.liveAgentTelemetry" ${h.liveAgentTelemetry ? 'checked' : ''} />
+      </div>
+      <div class="field-row">
+        <div>
+          <strong>SessionStart health banner</strong>
+          <div class="field-desc">Renders inline to you only (<code>metadata.user_markdown</code>, 0 model tokens).</div>
+        </div>
+        <select class="select-input" data-setting="hooks.sessionStartBanner">
+          <option value="off" ${h.sessionStartBanner === 'off' ? 'selected' : ''}>Off</option>
+          <option value="gaps-only" ${h.sessionStartBanner === 'gaps-only' ? 'selected' : ''}>When gaps exist</option>
+          <option value="summary" ${h.sessionStartBanner === 'summary' ? 'selected' : ''}>Always summary</option>
+        </select>
+      </div>
+      <div class="field-row">
+        <div>
+          <strong>Stop hook guardrail</strong>
+          <div class="field-desc">Check BMAD store contradictions before agent stops (loop-safe).</div>
+        </div>
+        <select class="select-input" data-setting="hooks.stopGuardrail">
+          <option value="off" ${h.stopGuardrail === 'off' ? 'selected' : ''}>Off</option>
+          <option value="warn" ${h.stopGuardrail === 'warn' ? 'selected' : ''}>Log warning only</option>
+          <option value="enforce" ${h.stopGuardrail === 'enforce' ? 'selected' : ''}>Enforce (continue once)</option>
+        </select>
+      </div>
+      <div style="padding-top:6px">
+        <div class="field-desc" style="margin-bottom:5px">Checks monitored by Stop guardrail:</div>
+        <div class="split-actions">
+          ${GUARDRAIL_CHECKS.map((code) => {
+            const on = h.stopGuardrailChecks.includes(code)
+            return `<button type="button" class="btn btn-sm ${on ? 'btn-primary' : ''}" data-toggle-check="${code}">${code}</button>`
+          }).join('')}
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="section-head"><span>Live Graph, Context & Actions</span></div>
+      <div class="field-row">
+        <div>
+          <strong>Live refresh interval</strong>
+          <div class="field-desc">Zero-token MCP App polling cadence.</div>
+        </div>
+        <select class="select-input" data-setting="live.pollIntervalMs" data-type="number">
+          <option value="1000" ${l.pollIntervalMs === 1000 ? 'selected' : ''}>1 second</option>
+          <option value="2000" ${l.pollIntervalMs === 2000 ? 'selected' : ''}>2 seconds</option>
+          <option value="5000" ${l.pollIntervalMs === 5000 ? 'selected' : ''}>5 seconds</option>
+          <option value="0" ${l.pollIntervalMs === 0 ? 'selected' : ''}>Manual only</option>
+        </select>
+      </div>
+      <div class="field-row">
+        <div>
+          <strong>Stale agent fade timeout</strong>
+          <div class="field-desc">Fade active agent to idle after inactivity (seconds).</div>
+        </div>
+        <input type="number" min="15" max="3600" class="text-input" style="width:82px" data-setting="live.staleAgentTimeoutSec" data-type="number" value="${l.staleAgentTimeoutSec}" />
+      </div>
+      <div class="field-row">
+        <div>
+          <strong>Auto-sync model context</strong>
+          <div class="field-desc">Inform agent silently when you click a ticket or initiative.</div>
+        </div>
+        <input type="checkbox" data-setting="live.autoSyncModelContext" ${l.autoSyncModelContext ? 'checked' : ''} />
+      </div>
+      <div class="field-row">
+        <div>
+          <strong>Default "Ask agent" action</strong>
+          <div class="field-desc">Primary button behavior (other modes stay one click away).</div>
+        </div>
+        <select class="select-input" data-setting="ui.defaultAskMode">
+          <option value="current" ${u.defaultAskMode === 'current' ? 'selected' : ''}>Send to current chat</option>
+          <option value="new" ${u.defaultAskMode === 'new' ? 'selected' : ''}>Start new background chat</option>
+          <option value="copy" ${u.defaultAskMode === 'copy' ? 'selected' : ''}>Copy prompt only</option>
+        </select>
+      </div>
+      <div class="field-row">
+        <div>
+          <strong>Show quiet footnote notes (L1 / E1)</strong>
+          <div class="field-desc">Display ignored files & empty initiative counts beneath gaps.</div>
+        </div>
+        <input type="checkbox" data-setting="ui.showIgnoredNotes" ${u.showIgnoredNotes ? 'checked' : ''} />
+      </div>
+    </div>
+
+    <div class="card" style="grid-column:1 / -1">
+      <div class="section-head"><span>Add / Pin BMAD Project Workspace</span></div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap">
+        <input type="text" class="text-input" style="flex:1;min-width:220px" placeholder="/absolute/path/to/your-bmad-v7-project" data-ws-input value="${esc(state.addWsDraft)}" />
+        <button type="button" class="btn btn-primary" data-add-ws="1">Add & Open</button>
+      </div>
+      <div class="field-desc">Tip: Workspaces are also discovered automatically whenever you open a conversation in a BMAD v7+ repo.</div>
+    </div>
+  </div>`
+}
+
+function renderDrawer() {
+  if (state.filePreview) {
+    const fp = state.filePreview
+    return `<div class="drawer-backdrop" data-close-drawer="1">
+      <div class="drawer-panel" role="dialog" aria-label="File preview">
+        <div class="topbar-row">
+          <strong style="font-size:13px">${esc(fp.path)}</strong>
+          <button type="button" class="btn btn-sm" data-close-drawer="1">Close</button>
+        </div>
+        ${fp.truncated ? '<div class="tag" data-tone="warn">Showing first 64 KiB (read-only)</div>' : ''}
+        <pre class="code-preview">${esc(fp.content)}</pre>
+      </div>
+    </div>`
+  }
+
+  if (!state.selectedTicket) return ''
+  const t = state.selectedTicket
+  const init = state.snapshot?.selectedInitiative
+  const liveAgents = state.snapshot?.live?.activeByTicket?.[t.ref] ?? []
+  const prompt = `Inspect and work on BMAD ticket ${t.ref} ("${t.title}", status: ${t.status}) in initiative ${init?.slug ?? ''}`
+    + (t.primaryFile?.path ? ` (${t.primaryFile.path})` : '')
+    + '. Check its dependencies, acceptance criteria, and any review patches.'
+
+  return `<div class="drawer-backdrop" data-close-drawer="1">
+    <div class="drawer-panel" role="dialog" aria-label="Ticket ${esc(t.ref)} details">
+      <div class="topbar-row">
+        <div class="ticket-top">
+          <span class="ticket-ref">${esc(t.ref)}</span>
+          <span class="tag" data-tone="${STATUS_TONE[t.status] ?? 'neutral'}">${esc(t.status)}</span>
+          <span class="tag">${esc(t.type)}</span>
+          ${t.hitl ? '<span class="tag" data-tone="warn">HITL</span>' : ''}
+        </div>
+        <button type="button" class="btn btn-sm" data-close-drawer="1">Close</button>
+      </div>
+      <h3 style="margin:0;font-size:15px">${esc(t.title)}</h3>
+      <div class="field-desc">Epic: <strong>${esc(t.epicTitle)}</strong> (${esc(t.epicSlug)})</div>
+
+      ${liveAgents.length > 0 ? `<div class="card" style="border-color:var(--bmad-success)">
+        <div class="section-head"><span>Active Antigravity Agents on this ticket</span></div>
+        ${liveAgents.map((a) => `<div class="ticket-top">
+          <span class="tag" data-tone="success">● ${esc(a.status)}</span>
+          <strong>${esc(a.name)}</strong>
+          ${a.currentTool ? `<code>${esc(a.currentTool)}</code>` : ''}
+        </div>`).join('')}
+      </div>` : ''}
+
+      <div class="card">
+        ${t.blockedReason ? `<div style="color:var(--bmad-error)"><strong>Blocked:</strong> ${esc(t.blockedReason)}</div>` : ''}
+        <div class="ticket-meta">
+          ${t.assignee ? `<span>Assignee: @${esc(t.assignee)}</span>` : ''}
+          ${t.estimate ? `<span>Estimate: ${esc(t.estimate)}</span>` : ''}
+          ${t.risk ? `<span>Risk: ${esc(t.risk)}</span>` : ''}
+          <span>Linked by: ${esc(t.linkedBy)}</span>
+        </div>
+        ${t.after?.length ? `<div class="field-desc">Depends on (<code>after</code>): ${t.after.map((d) => `<button type="button" class="btn btn-sm" data-open-ticket="${esc(d)}">${esc(d)}</button>`).join(' ')}</div>` : ''}
+        ${t.covers?.length ? `<div class="field-desc">Covers requirements: ${t.covers.map((c) => `<span class="tag">${esc(c)}</span>`).join(' ')}</div>` : ''}
+        ${t.untickedReviewPatches > 0 ? `<div style="color:var(--bmad-warn)"><strong>${t.untickedReviewPatches}</strong> unticked <code>[Review][Patch]</code> item(s)</div>` : ''}
+      </div>
+
+      <div class="split-actions">
+        ${t.planFile?.path ? `<button type="button" class="btn btn-sm" data-open-file="${esc(t.planFile.path)}" data-open-uri="${esc(t.planFile.fileUri ?? '')}">Open plan file</button>` : ''}
+        ${t.leafFile?.path ? `<button type="button" class="btn btn-sm" data-open-file="${esc(t.leafFile.path)}" data-open-uri="${esc(t.leafFile.fileUri ?? '')}">Open ticket file</button>` : ''}
+      </div>
+
+      <div style="margin-top:4px">
+        <div class="section-head" style="margin-bottom:6px"><span>Agent Actions</span></div>
+        ${renderSplitAskButtons(prompt, 'Ask agent')}
+      </div>
+    </div>
+  </div>`
+}
+
+function render() {
+  const root = document.getElementById('app')
+  if (!root) return
+
+  if (state.loading && !state.snapshot) {
+    root.innerHTML = `<div class="app-shell"><div class="main-content"><div class="card">Loading BMAD v7 Sprint Board…</div></div></div>`
+    return
+  }
+
+  const snap = state.snapshot
+  const project = snap?.project ?? { version: 'none', summaries: [], initiatives: [] }
+  const init = snap?.selectedInitiative ?? null
+  const live = snap?.live ?? { activeCount: 0, parallelCount: 0, totalTracked: 0, agents: [], activeByTicket: {}, warnings: [], events: [] }
+  const portfolio = snap?.portfolio ?? []
+  const settings = snap?.settings ?? { hooks: {}, live: {}, ui: {} }
+
+  let bodyHtml = ''
+  if (state.error) {
+    bodyHtml = `<div class="warning-banner"><strong>Error</strong><div>${esc(state.error)}</div></div>`
+  } else if (project.version === 'v6' && state.tab !== 'settings' && state.tab !== 'initiatives') {
+    bodyHtml = `<div class="empty-box">
+      <strong>BMAD v6 project detected</strong>
+      <div class="field-desc">This plugin targets <strong>BMAD v7+</strong> ticket stores (<code>_bmad/config.toml</code> + <code>tickets.toml</code>). Upgrade the project to BMAD v7 or switch workspaces in Settings / Initiatives.</div>
+    </div>`
+  } else if (project.version === 'none' && state.tab !== 'settings' && state.tab !== 'initiatives') {
+    bodyHtml = `<div class="empty-box">
+      <strong>No BMAD v7+ project selected yet</strong>
+      <div class="field-desc">Open any conversation inside a BMAD v7+ workspace (auto-discovered via <code>SessionStart</code> hook) or add a workspace path below.</div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap">
+        <input type="text" class="text-input" style="flex:1;min-width:200px" placeholder="/absolute/path/to/bmad-project" data-ws-input value="${esc(state.addWsDraft)}" />
+        <button type="button" class="btn btn-primary" data-add-ws="1">Open Workspace</button>
+      </div>
+    </div>`
+  } else if (state.tab === 'status') {
+    bodyHtml = renderStatusView(init, live, settings)
+  } else if (state.tab === 'live') {
+    bodyHtml = renderLiveGraphView(init, live)
+  } else if (state.tab === 'kanban') {
+    bodyHtml = renderKanbanView(init, live)
+  } else if (state.tab === 'requirements') {
+    bodyHtml = renderRequirementsView(init, live)
+  } else if (state.tab === 'epics') {
+    bodyHtml = renderEpicsView(init, live)
+  } else if (state.tab === 'initiatives') {
+    bodyHtml = renderInitiativesView(project, portfolio)
+  } else if (state.tab === 'settings') {
+    bodyHtml = renderSettingsView(settings)
+  }
+
+  const gapCount = (init?.health?.unfinished ?? 0) + (init?.health?.contradictions ?? 0)
+
+  root.innerHTML = `<div class="app-shell">
+    <header class="topbar">
+      <div class="topbar-row">
+        <div class="brand-group">
+          <span class="brand-title">BMAD Board</span>
+          ${project.summaries.length > 0 ? `<select class="ws-select" data-quick-init aria-label="Select initiative">
+            ${project.summaries.map((s) => `<option value="${esc(s.slug)}" ${s.selected ? 'selected' : ''}>${esc(s.slug)}${s.active ? ' ★' : ''}</option>`).join('')}
+          </select>` : (project.workspaceName ? `<span class="tag">${esc(project.workspaceName)}</span>` : '')}
+        </div>
+        <div class="topbar-actions">
+          <button type="button" class="live-pill" data-active="${live.activeCount > 0}" data-jump-tab="live" title="Open real-time Antigravity agent graph">
+            <span class="pulse-dot"></span>
+            <span>${live.activeCount > 0 ? `${live.activeCount} live` : 'Idle'}</span>
+          </button>
+          <button type="button" class="btn btn-sm" data-refresh="1" title="Refresh BMAD files and live activity">↻</button>
+        </div>
+      </div>
+      <div class="tablist" role="tablist" aria-label="BMAD Sprint Board views">
+        ${TABS.map((t) => {
+          let badge = ''
+          if (t.id === 'live' && live.activeCount > 0) {
+            badge = `<span class="tab-badge" data-tone="live">${live.activeCount}</span>`
+          } else if (t.id === 'status' && gapCount > 0) {
+            badge = `<span class="tab-badge" data-tone="${(init?.health?.contradictions ?? 0) > 0 ? 'warn' : ''}">${gapCount}</span>`
+          }
+          return `<button type="button" role="tab" class="tab-btn" id="tab-${t.id}" aria-selected="${state.tab === t.id}" tabindex="${state.tab === t.id ? 0 : -1}" data-tab="${t.id}">${esc(t.label)}${badge}</button>`
+        }).join('')}
+      </div>
+    </header>
+    <main class="main-content" role="tabpanel" aria-labelledby="tab-${state.tab}">
+      ${bodyHtml}
+    </main>
+    ${renderDrawer()}
+    ${state.toast ? `<div class="toast" role="status" aria-live="polite">${esc(state.toast)}</div>` : ''}
+  </div>`
+}
+
+// Delegated event handling (clean, single attachment)
+document.addEventListener('click', (event) => {
+  const target = event.target.closest('button, g[data-ticket-ref], [data-close-drawer]')
+  if (!target) return
+
+  if (target.dataset.closeDrawer && (event.target === target || target.tagName === 'BUTTON')) {
+    state.filePreview = null
+    state.selectedTicket = null
+    render()
+    return
+  }
+
+  if (target.dataset.tab || target.dataset.jumpTab) {
+    const nextTab = target.dataset.tab ?? target.dataset.jumpTab
+    state.tab = nextTab
+    render()
+    document.getElementById(`tab-${nextTab}`)?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+    if (nextTab === 'initiatives') void pollNow({ quiet: true })
+    return
+  }
+
+  if (target.dataset.refresh) {
+    void pollNow({ quiet: false })
+    showToast('Refreshed')
+    return
+  }
+
+  if (target.dataset.toggleLane) {
+    const st = target.dataset.toggleLane
+    if (state.foldedLanes.has(st)) state.foldedLanes.delete(st)
+    else state.foldedLanes.add(st)
+    render()
+    return
+  }
+
+  if (target.dataset.askMode && target.dataset.prompt) {
+    void sendPrompt(target.dataset.prompt, target.dataset.askMode)
+    return
+  }
+
+  if (target.dataset.openTicket || target.dataset.ticketRef) {
+    const ref = target.dataset.openTicket ?? target.dataset.ticketRef
+    const t = findTicket(ref)
+    if (t) {
+      state.selectedTicket = t
+      state.filePreview = null
+      render()
+      void syncModelContext(
+        `User is inspecting BMAD ticket ${t.ref} ("${t.title}", status: ${t.status}, epic: ${t.epicSlug})`
+        + (t.primaryFile?.path ? `, file: ${t.primaryFile.path}` : '')
+        + '.',
+      )
+    }
+    return
+  }
+
+  if (target.dataset.openFile) {
+    void openWorkspaceFile({
+      path: target.dataset.openFile,
+      fileUri: target.dataset.openUri || null,
+    })
+    return
+  }
+
+  if (target.dataset.graphFilter) {
+    state.graphFilter = target.dataset.graphFilter
+    render()
+    return
+  }
+
+  if (target.dataset.graphZoom) {
+    if (target.dataset.graphZoom === 'reset') state.graphZoom = 1
+    else state.graphZoom = Math.min(2, Math.max(0.5, state.graphZoom + Number(target.dataset.graphZoom)))
+    render()
+    return
+  }
+
+  if (target.dataset.togglePause) {
+    state.livePaused = !state.livePaused
+    schedulePoll()
+    render()
+    return
+  }
+
+  if (target.dataset.selectInitiative) {
+    const slug = target.dataset.selectInitiative
+    void (async () => {
+      const res = await callAppTool('bmad_ui_select_initiative', {
+        workspacePath: state.snapshot?.project?.workspacePath,
+        initiative: slug,
+      })
+      if (res?.structuredContent) {
+        applySnapshot(res.structuredContent)
+        state.tab = 'status'
+        render()
+        void syncModelContext(`User switched BMAD Sprint Board view to initiative "${slug}".`)
+      }
+    })()
+    return
+  }
+
+  if (target.dataset.selectWorkspace) {
+    const ws = target.dataset.selectWorkspace
+    void (async () => {
+      const res = await callAppTool('bmad_ui_select_workspace', { workspacePath: ws })
+      if (res?.structuredContent) {
+        applySnapshot(res.structuredContent)
+        state.tab = 'status'
+        render()
+      }
+    })()
+    return
+  }
+
+  if (target.dataset.removeWorkspace) {
+    const ws = target.dataset.removeWorkspace
+    void (async () => {
+      const res = await callAppTool('bmad_ui_remove_workspace', { workspacePath: ws })
+      if (res?.structuredContent) applySnapshot(res.structuredContent)
+    })()
+    return
+  }
+
+  if (target.dataset.addWs) {
+    const input = document.querySelector('[data-ws-input]')
+    const val = (input?.value ?? state.addWsDraft).trim()
+    if (!val) return
+    void (async () => {
+      try {
+        const res = await callAppTool('bmad_ui_select_workspace', { workspacePath: val, pin: true })
+        if (res?.structuredContent) {
+          state.addWsDraft = ''
+          applySnapshot(res.structuredContent)
+          state.tab = 'status'
+          render()
+          showToast('Workspace added')
+        }
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err))
+      }
+    })()
+    return
+  }
+
+  if (target.dataset.toggleCheck) {
+    const code = target.dataset.toggleCheck
+    const current = state.snapshot?.settings?.hooks?.stopGuardrailChecks ?? []
+    const next = current.includes(code)
+      ? current.filter((c) => c !== code)
+      : [...current, code]
+    if (next.length === 0) return
+    void saveSettingPatch({ hooks: { stopGuardrailChecks: next } })
+  }
+})
+
+document.addEventListener('change', (event) => {
+  const el = event.target
+  if (el.matches('[data-quick-init]')) {
+    const slug = el.value
+    void (async () => {
+      const res = await callAppTool('bmad_ui_select_initiative', {
+        workspacePath: state.snapshot?.project?.workspacePath,
+        initiative: slug,
+      })
+      if (res?.structuredContent) {
+        applySnapshot(res.structuredContent)
+        void syncModelContext(`User switched BMAD Sprint Board view to initiative "${slug}".`)
+      }
+    })()
+    return
+  }
+
+  if (el.matches('[data-kanban-epic]')) { state.kanbanEpic = el.value; render(); return }
+  if (el.matches('[data-kanban-type]')) { state.kanbanType = el.value; render(); return }
+  if (el.matches('[data-kanban-live]')) { state.kanbanOnlyLive = el.checked; render(); return }
+  if (el.matches('[data-kanban-hitl]')) { state.kanbanOnlyHitl = el.checked; render(); return }
+
+  if (el.matches('[data-setting]')) {
+    const [section, key] = el.dataset.setting.split('.')
+    let val = el.type === 'checkbox' ? el.checked : el.value
+    if (el.dataset.type === 'number') val = Number(val)
+    void saveSettingPatch({ [section]: { [key]: val } })
+  }
+})
+
+document.addEventListener('input', (event) => {
+  if (event.target.matches('[data-ws-input]')) {
+    state.addWsDraft = event.target.value
+  }
+})
+
+// Keyboard navigation for accessible tablist + Esc drawer close
+document.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape' && (state.selectedTicket || state.filePreview)) {
+    state.selectedTicket = null
+    state.filePreview = null
+    render()
+    return
+  }
+  const tabEl = event.target.closest?.('[role="tab"]')
+  if (!tabEl) return
+  const idx = TABS.findIndex((t) => t.id === tabEl.dataset.tab)
+  if (idx === -1) return
+  if (event.key === 'ArrowRight' || event.key === 'ArrowLeft') {
+    event.preventDefault()
+    const nextIdx = (idx + (event.key === 'ArrowRight' ? 1 : -1) + TABS.length) % TABS.length
+    state.tab = TABS[nextIdx].id
+    render()
+    const nextBtn = document.getElementById(`tab-${state.tab}`)
+    nextBtn?.focus()
+    nextBtn?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+  }
+})
+
+async function saveSettingPatch(patch) {
+  try {
+    const res = await callAppTool('bmad_ui_update_settings', patch)
+    if (res?.structuredContent?.settings && state.snapshot) {
+      state.snapshot.settings = res.structuredContent.settings
+      schedulePoll()
+      render()
+      showToast('Settings saved')
+    }
+  } catch (err) {
+    showToast(`Save failed: ${err instanceof Error ? err.message : err}`)
+  }
+}
+
+function applyHostTheme(ctx) {
+  if (!ctx) return
+  if (ctx.theme) {
+    applyDocumentTheme(ctx.theme)
+    document.documentElement.dataset.theme = ctx.theme
+  }
+  if (ctx.styles?.variables) applyHostStyleVariables(ctx.styles.variables)
+  if (ctx.styles?.css?.fonts) applyHostFonts(ctx.styles.css.fonts)
+}
+
+async function boot() {
+  if (window.__BMAD_DEMO_DATA__) {
+    applySnapshot(window.__BMAD_DEMO_DATA__)
+    return
+  }
+
+  app.ontoolresult = (result) => {
+    if (result?.structuredContent) {
+      applySnapshot(result.structuredContent)
+    }
+  }
+
+  app.onhostcontextchanged = (ctx) => {
+    applyHostTheme(ctx)
+  }
+
+  try {
+    await app.connect()
+    applyHostTheme(app.getHostContext())
+    // If launched manually with `{}` and no ontoolresult yet, fetch snapshot directly
+    setTimeout(() => {
+      if (!state.snapshot) void pollNow({ quiet: false })
+    }, 120)
+  } catch (err) {
+    state.loading = false
+    state.error = `Could not connect to Antigravity MCP App host: ${err instanceof Error ? err.message : err}`
+    render()
+  }
+}
+
+render()
+void boot()

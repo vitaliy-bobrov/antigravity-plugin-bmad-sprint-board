@@ -1,0 +1,36 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "bmad-sprint-board",
+  "displayName": "BMAD Sprint Board",
+  "version": "1.0.0",
+  "description": "Track BMAD v7+ projects in Antigravity with interactive side-panel, full-page portfolio, and inline MCP App views, a real-time parallel agent execution graph, all 13 deterministic store health checks, and configurable lifecycle hooks.",
+  "logo": "assets/logo.svg",
+  "category": "Developer Tools",
+  "suggestedPrompts": [
+    "Open the BMAD Sprint Board in the side panel and show current initiative health",
+    "Show me a quick inline BMAD sprint summary and what ticket I should work on next",
+    "Audit BMAD v7 gaps and contradictions and help me triage high-severity findings",
+    "Show the live execution graph of Antigravity agents working on BMAD tickets"
+  ],
+  "keywords": [
+    "bmad",
+    "bmad-v7",
+    "sprint-board",
+    "kanban",
+    "requirements",
+    "live-graph",
+    "mcp-app",
+    "project-tracking"
+  ],
+  "author": {
+    "name": "Vitaliy Bobrov",
+    "url": "https://github.com/vitaliy-bobrov"
+  },
+  "homepage": "https://github.com/vitaliy-bobrov/antigravity-plugin-bmad-sprint-board",
+  "repository": "https://github.com/vitaliy-bobrov/antigravity-plugin-bmad-sprint-board",
+  "license": "MIT",
+  "skills": [
+    "./skills"
+  ],
+  "mcpServers": "./mcp_config.json"
+}
