@@ -7,6 +7,7 @@ import path from 'node:path'
 import { KNOWN_STATUS, SETTLED, STATUS_ORDER, nextStep, statusLanes } from './model.js'
 import { BUCKETS, SEVERITY, detectInitiative } from './detect.js'
 import { coverageOf, coverageState } from './requirements.js'
+import { parseGitHubWorkspace } from './github-io.js'
 
 const SEVERITY_RANK = Object.fromEntries(SEVERITY.map((s, i) => [s, i]))
 
@@ -18,6 +19,16 @@ function toFileUrl(absPath) {
 
 function resolveFile(rootDir, relPath) {
   if (!rootDir || !relPath) return { path: relPath ?? null, absPath: null, fileUri: null }
+  const gh = parseGitHubWorkspace(rootDir)
+  if (gh) {
+    const cleanRel = String(relPath).replace(/^\/+/, '')
+    return {
+      path: cleanRel,
+      absPath: cleanRel,
+      fileUri: null,
+      webUrl: `https://github.com/${gh.owner}/${gh.repo}/blob/${encodeURIComponent(gh.ref || 'HEAD')}/${cleanRel}`,
+    }
+  }
   const absPath = path.resolve(rootDir, relPath)
   return { path: relPath, absPath, fileUri: toFileUrl(absPath) }
 }
@@ -300,10 +311,17 @@ export function serializeProject(scanResult, rootDir = null, selectedSlug = null
     nextLabel: init.next?.label ?? null,
   }))
 
+  const gh = rootDir ? parseGitHubWorkspace(rootDir) : null
+  const workspacePath = gh ? gh.id : (rootDir ? path.resolve(rootDir) : null)
+  const workspaceName = gh ? gh.displayName : (rootDir ? path.basename(path.resolve(rootDir)) : null)
+
   return {
     scannedAt: new Date().toISOString(),
-    workspacePath: rootDir ? path.resolve(rootDir) : null,
-    workspaceName: rootDir ? path.basename(path.resolve(rootDir)) : null,
+    workspacePath,
+    workspaceName,
+    workspaceKind: gh ? 'github' : 'local',
+    remoteRef: gh ? (gh.ref ?? null) : null,
+    remoteWebUrl: gh ? gh.webUrl : null,
     version: scanResult.version,
     config: {
       outputFolder: scanResult.config?.outputFolder ?? null,

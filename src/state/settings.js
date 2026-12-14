@@ -9,6 +9,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { parseGitHubWorkspace } from '../core/github-io.js'
 
 export const DEFAULT_SETTINGS = Object.freeze({
   hooks: {
@@ -22,6 +23,11 @@ export const DEFAULT_SETTINGS = Object.freeze({
     pollIntervalMs: 2000, // 1000 | 2000 | 5000 | 0
     staleAgentTimeoutSec: 120,
     autoSyncModelContext: true,
+  },
+  remote: {
+    enableGitHubProjects: true,
+    autoDiscoverGitHub: true,
+    cacheTtlSec: 30,
   },
   ui: {
     defaultAskMode: 'current', // 'current' | 'new' | 'copy'
@@ -43,7 +49,7 @@ const VALID_GRAPH_FILTERS = new Set(['all', 'active', 'open'])
 const VALID_CHECKS = new Set(['REQ', 'B1', 'B3', 'U1', 'U2', 'E2', 'C1', 'C2', 'L2', 'L3', 'L4'])
 
 /**
- * Clean and expand user-entered paths: strips surrounding quotes, converts
+ * Clean and expand user-entered local paths: strips surrounding quotes, converts
  * `file://` URIs, and expands leading `~` to the user's home directory.
  */
 export function expandUserPath(rawPath) {
@@ -65,6 +71,23 @@ export function expandUserPath(rawPath) {
     return path.resolve(path.join(os.homedir(), s.slice(2)))
   }
   return path.resolve(s)
+}
+
+/**
+ * Normalize either a remote GitHub workspace (`github:owner/repo[@ref]`,
+ * `https://github.com/owner/repo`, `owner/repo`) or a local directory path.
+ */
+export function normalizeWorkspaceId(rawPath) {
+  if (typeof rawPath !== 'string') return ''
+  const gh = parseGitHubWorkspace(rawPath)
+  if (gh) return gh.id
+  return expandUserPath(rawPath)
+}
+
+export function workspaceDisplayName(workspaceId) {
+  const gh = parseGitHubWorkspace(workspaceId)
+  if (gh) return gh.displayName
+  return path.basename(path.resolve(workspaceId))
 }
 
 function isUnexpandedPlaceholder(value) {
@@ -108,6 +131,7 @@ export function normalizeSettings(raw) {
   const input = raw && typeof raw === 'object' ? raw : {}
   const hooksIn = input.hooks && typeof input.hooks === 'object' ? input.hooks : {}
   const liveIn = input.live && typeof input.live === 'object' ? input.live : {}
+  const remoteIn = input.remote && typeof input.remote === 'object' ? input.remote : {}
   const uiIn = input.ui && typeof input.ui === 'object' ? input.ui : {}
   const wsIn = input.workspaces && typeof input.workspaces === 'object' ? input.workspaces : {}
 
@@ -121,23 +145,33 @@ export function normalizeSettings(raw) {
     ? Math.round(staleRaw)
     : DEFAULT_SETTINGS.live.staleAgentTimeoutSec
 
+  const cacheTtlRaw = Number(remoteIn.cacheTtlSec)
+  const cacheTtlSec = Number.isFinite(cacheTtlRaw) && cacheTtlRaw >= 10 && cacheTtlRaw <= 600
+    ? Math.round(cacheTtlRaw)
+    : DEFAULT_SETTINGS.remote.cacheTtlSec
+
   const checks = Array.isArray(hooksIn.stopGuardrailChecks)
     ? hooksIn.stopGuardrailChecks.filter((c) => typeof c === 'string' && VALID_CHECKS.has(c))
     : [...DEFAULT_SETTINGS.hooks.stopGuardrailChecks]
 
   const pinned = Array.isArray(wsIn.pinned)
-    ? [...new Set(wsIn.pinned.filter((p) => typeof p === 'string' && p.trim()).map((p) => path.resolve(p.trim())))]
+    ? [...new Set(wsIn.pinned.filter((p) => typeof p === 'string' && p.trim()).map((p) => normalizeWorkspaceId(p)).filter(Boolean))]
     : []
 
   const discovered = Array.isArray(wsIn.discovered)
     ? wsIn.discovered
         .filter((d) => d && typeof d.path === 'string' && d.path.trim())
-        .map((d) => ({
-          path: path.resolve(d.path.trim()),
-          name: typeof d.name === 'string' && d.name.trim() ? d.name.trim() : path.basename(path.resolve(d.path.trim())),
-          lastSeenAt: typeof d.lastSeenAt === 'string' ? d.lastSeenAt : new Date().toISOString(),
-          bmadVersion: typeof d.bmadVersion === 'string' ? d.bmadVersion : null,
-        }))
+        .map((d) => {
+          const normId = normalizeWorkspaceId(d.path)
+          return {
+            path: normId,
+            name: typeof d.name === 'string' && d.name.trim() ? d.name.trim() : workspaceDisplayName(normId),
+            kind: parseGitHubWorkspace(normId) ? 'github' : 'local',
+            lastSeenAt: typeof d.lastSeenAt === 'string' ? d.lastSeenAt : new Date().toISOString(),
+            bmadVersion: typeof d.bmadVersion === 'string' ? d.bmadVersion : null,
+          }
+        })
+        .filter((d) => Boolean(d.path))
         .slice(0, 30)
     : []
 
@@ -145,7 +179,8 @@ export function normalizeSettings(raw) {
   if (wsIn.selectedInitiativeByWorkspace && typeof wsIn.selectedInitiativeByWorkspace === 'object') {
     for (const [k, v] of Object.entries(wsIn.selectedInitiativeByWorkspace)) {
       if (typeof k === 'string' && typeof v === 'string' && v.trim()) {
-        selectedInitMap[path.resolve(k)] = v.trim()
+        const normKey = normalizeWorkspaceId(k)
+        if (normKey) selectedInitMap[normKey] = v.trim()
       }
     }
   }
@@ -173,6 +208,15 @@ export function normalizeSettings(raw) {
         ? liveIn.autoSyncModelContext
         : DEFAULT_SETTINGS.live.autoSyncModelContext,
     },
+    remote: {
+      enableGitHubProjects: typeof remoteIn.enableGitHubProjects === 'boolean'
+        ? remoteIn.enableGitHubProjects
+        : DEFAULT_SETTINGS.remote.enableGitHubProjects,
+      autoDiscoverGitHub: typeof remoteIn.autoDiscoverGitHub === 'boolean'
+        ? remoteIn.autoDiscoverGitHub
+        : DEFAULT_SETTINGS.remote.autoDiscoverGitHub,
+      cacheTtlSec,
+    },
     ui: {
       defaultAskMode: VALID_ASK_MODES.has(uiIn.defaultAskMode)
         ? uiIn.defaultAskMode
@@ -188,7 +232,7 @@ export function normalizeSettings(raw) {
       pinned,
       discovered,
       selectedWorkspace: typeof wsIn.selectedWorkspace === 'string' && wsIn.selectedWorkspace.trim()
-        ? path.resolve(wsIn.selectedWorkspace.trim())
+        ? normalizeWorkspaceId(wsIn.selectedWorkspace)
         : null,
       selectedInitiativeByWorkspace: selectedInitMap,
     },
@@ -215,6 +259,7 @@ export function updateSettings(dataDir, patch) {
   const merged = {
     hooks: { ...current.hooks, ...(p.hooks ?? {}) },
     live: { ...current.live, ...(p.live ?? {}) },
+    remote: { ...current.remote, ...(p.remote ?? {}) },
     ui: { ...current.ui, ...(p.ui ?? {}) },
     workspaces: {
       ...current.workspaces,
@@ -230,7 +275,8 @@ export function updateSettings(dataDir, patch) {
 
 export function recordWorkspace(dataDir, workspacePath, { bmadVersion = null, selectIfEmpty = false, pin = false } = {}) {
   if (!workspacePath || typeof workspacePath !== 'string') return loadSettings(dataDir)
-  const resolved = path.resolve(workspacePath)
+  const resolved = normalizeWorkspaceId(workspacePath)
+  if (!resolved) return loadSettings(dataDir)
   const current = loadSettings(dataDir)
   const now = new Date().toISOString()
 
@@ -238,7 +284,8 @@ export function recordWorkspace(dataDir, workspacePath, { bmadVersion = null, se
   const rest = current.workspaces.discovered.filter((w) => w.path !== resolved)
   const updatedEntry = {
     path: resolved,
-    name: path.basename(resolved),
+    name: workspaceDisplayName(resolved),
+    kind: parseGitHubWorkspace(resolved) ? 'github' : 'local',
     lastSeenAt: now,
     bmadVersion: bmadVersion ?? existing?.bmadVersion ?? null,
   }
@@ -255,7 +302,7 @@ export function recordWorkspace(dataDir, workspacePath, { bmadVersion = null, se
 }
 
 export function removeWorkspace(dataDir, workspacePath) {
-  const resolved = path.resolve(workspacePath)
+  const resolved = normalizeWorkspaceId(workspacePath)
   const current = loadSettings(dataDir)
   current.workspaces.pinned = current.workspaces.pinned.filter((p) => p !== resolved)
   current.workspaces.discovered = current.workspaces.discovered.filter((d) => d.path !== resolved)
@@ -270,7 +317,8 @@ export function listKnownWorkspaces(settings) {
   for (const p of settings.workspaces.pinned) {
     seen.set(p, {
       path: p,
-      name: path.basename(p),
+      name: workspaceDisplayName(p),
+      kind: parseGitHubWorkspace(p) ? 'github' : 'local',
       pinned: true,
       lastSeenAt: null,
       bmadVersion: null,
@@ -280,7 +328,8 @@ export function listKnownWorkspaces(settings) {
     const prev = seen.get(d.path)
     seen.set(d.path, {
       path: d.path,
-      name: d.name || path.basename(d.path),
+      name: d.name || workspaceDisplayName(d.path),
+      kind: d.kind ?? (parseGitHubWorkspace(d.path) ? 'github' : 'local'),
       pinned: prev?.pinned ?? false,
       lastSeenAt: d.lastSeenAt,
       bmadVersion: d.bmadVersion ?? prev?.bmadVersion ?? null,

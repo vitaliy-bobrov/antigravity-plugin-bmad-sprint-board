@@ -37803,6 +37803,357 @@ function createNodeIo(rootDir) {
   };
 }
 
+// src/core/github-io.js
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+var execFileAsync = promisify(execFile);
+var TREE_CACHE_MAX = 40;
+var treeCache = /* @__PURE__ */ new Map();
+var blobCache = /* @__PURE__ */ new Map();
+var cachedAuthStatus = null;
+var cachedAuthAt = 0;
+var AUTH_CACHE_TTL_MS = 6e4;
+var OWNER_REPO_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\/[A-Za-z0-9._-]{1,100}$/;
+function parseGitHubWorkspace(raw) {
+  if (typeof raw !== "string") return null;
+  let s = raw.trim();
+  if (s.startsWith('"') && s.endsWith('"') || s.startsWith("'") && s.endsWith("'")) {
+    s = s.slice(1, -1).trim();
+  }
+  if (!s) return null;
+  if (s.startsWith("/") || s.startsWith("~") || s.startsWith(".") || s.startsWith("file://") || /^[A-Za-z]:[\\/]/.test(s)) {
+    return null;
+  }
+  let owner = null;
+  let repo = null;
+  let ref = null;
+  if (s.startsWith("github:")) {
+    const rest = s.slice("github:".length).trim();
+    const atIdx = rest.indexOf("@");
+    const slug = (atIdx >= 0 ? rest.slice(0, atIdx) : rest).replace(/\.git$/i, "").replace(/\/+$/, "");
+    ref = atIdx >= 0 ? rest.slice(atIdx + 1).trim() || null : null;
+    if (OWNER_REPO_RE.test(slug)) {
+      ;
+      [owner, repo] = slug.split("/");
+    }
+  } else if (/^https?:\/\/github\.com\//i.test(s)) {
+    try {
+      const u = new URL(s);
+      const segs = u.pathname.split("/").filter(Boolean);
+      if (segs.length >= 2) {
+        owner = segs[0];
+        repo = segs[1].replace(/\.git$/i, "");
+        if (segs[2] === "tree" && segs[3]) {
+          ref = segs.slice(3).join("/");
+        }
+      }
+    } catch {
+      return null;
+    }
+  } else if (/^git@github\.com:/i.test(s)) {
+    const slug = s.slice("git@github.com:".length).replace(/\.git$/i, "").replace(/\/+$/, "");
+    if (OWNER_REPO_RE.test(slug)) {
+      ;
+      [owner, repo] = slug.split("/");
+    }
+  } else {
+    const atIdx = s.indexOf("@");
+    const slug = (atIdx >= 0 ? s.slice(0, atIdx) : s).replace(/\.git$/i, "");
+    ref = atIdx >= 0 ? s.slice(atIdx + 1).trim() || null : null;
+    if (OWNER_REPO_RE.test(slug)) {
+      ;
+      [owner, repo] = slug.split("/");
+    }
+  }
+  if (!owner || !repo || !OWNER_REPO_RE.test(`${owner}/${repo}`)) return null;
+  const id = `github:${owner}/${repo}${ref ? `@${ref}` : ""}`;
+  return {
+    owner,
+    repo,
+    ref,
+    id,
+    displayName: `${owner}/${repo}${ref ? `@${ref}` : ""}`,
+    webUrl: `https://github.com/${owner}/${repo}${ref ? `/tree/${encodeURIComponent(ref)}` : ""}`
+  };
+}
+async function detectGitHubAuthStatus({ force = false } = {}) {
+  const now = Date.now();
+  if (!force && cachedAuthStatus && now - cachedAuthAt < AUTH_CACHE_TTL_MS) {
+    return cachedAuthStatus;
+  }
+  const hasEnvToken = Boolean((process.env.GITHUB_TOKEN || process.env.GH_TOKEN || "").trim());
+  let ghAvailable = false;
+  let ghAuthenticated = false;
+  try {
+    await execFileAsync("gh", ["--version"], { timeout: 3e3 });
+    ghAvailable = true;
+    try {
+      await execFileAsync("gh", ["auth", "status"], { timeout: 4e3 });
+      ghAuthenticated = true;
+    } catch {
+      ghAuthenticated = false;
+    }
+  } catch {
+    ghAvailable = false;
+    ghAuthenticated = false;
+  }
+  const mode = ghAuthenticated ? "gh-cli" : hasEnvToken ? "env-token" : "public-rest";
+  cachedAuthStatus = {
+    mode,
+    ghAvailable,
+    ghAuthenticated,
+    hasEnvToken,
+    canAccessPrivate: ghAuthenticated || hasEnvToken
+  };
+  cachedAuthAt = now;
+  return cachedAuthStatus;
+}
+function getEnvToken() {
+  return (process.env.GITHUB_TOKEN || process.env.GH_TOKEN || "").trim() || null;
+}
+async function ghApiJson(endpoint, { signal } = {}) {
+  const { stdout } = await execFileAsync(
+    "gh",
+    ["api", "-H", "Accept: application/vnd.github+json", endpoint],
+    { maxBuffer: 16 * 1024 * 1024, timeout: 15e3, signal }
+  );
+  return JSON.parse(stdout);
+}
+async function fetchApiJson(endpoint, { signal, fetchImpl = fetch } = {}) {
+  const url2 = endpoint.startsWith("http") ? endpoint : `https://api.github.com/${endpoint.replace(/^\/+/, "")}`;
+  const headers = {
+    Accept: "application/vnd.github+json",
+    "User-Agent": "antigravity-plugin-bmad-sprint-board"
+  };
+  const token = getEnvToken();
+  if (token) headers.Authorization = `Bearer ${token}`;
+  const res = await fetchImpl(url2, { headers, signal });
+  if (!res.ok) {
+    const err = new Error(`GitHub API ${res.status} for ${endpoint}`);
+    err.status = res.status;
+    throw err;
+  }
+  return res.json();
+}
+async function requestGitHubJson(endpoint, { signal, transport = null, fetchImpl = fetch } = {}) {
+  const auth = transport ? { mode: transport } : await detectGitHubAuthStatus();
+  if (auth.mode === "gh-cli") {
+    try {
+      return await ghApiJson(endpoint, { signal });
+    } catch (err) {
+      if (err?.code === "ENOENT" || /not logged into/i.test(String(err?.stderr || err?.message))) {
+        return fetchApiJson(endpoint, { signal, fetchImpl });
+      }
+      throw err;
+    }
+  }
+  return fetchApiJson(endpoint, { signal, fetchImpl });
+}
+function normalizeRel(relPath) {
+  return String(relPath ?? "").replace(/\\/g, "/").replace(/^\/+/, "").replace(/\/+$/, "");
+}
+function buildErrorHint(target, auth, err) {
+  const msg = String(err?.stderr || err?.message || err);
+  if (/404|Not Found|401|403|Bad credentials/i.test(msg)) {
+    if (!auth.canAccessPrivate) {
+      return `Cannot access ${target.displayName}. If this is a private repository, install & sign in with GitHub CLI ("gh auth login") or set GITHUB_TOKEN.`;
+    }
+    return `Cannot access ${target.displayName} (${msg.slice(0, 140)}). Verify the repo name, branch, and GitHub permissions.`;
+  }
+  if (/429|rate limit/i.test(msg)) {
+    return `GitHub API rate limit reached for ${target.displayName}. Sign in with "gh auth login" or set GITHUB_TOKEN for higher limits.`;
+  }
+  return `Failed to read ${target.displayName} from GitHub: ${msg.slice(0, 180)}`;
+}
+async function loadRepoTree(target, { cacheTtlSec = 30, forceRefresh = false, signal, fetchImpl = fetch, transport = null } = {}) {
+  const cacheKey = target.id;
+  const ttlMs = Math.max(5, cacheTtlSec) * 1e3;
+  const now = Date.now();
+  if (!forceRefresh) {
+    const cached2 = treeCache.get(cacheKey);
+    if (cached2 && now - cached2.fetchedAt < ttlMs) {
+      return cached2;
+    }
+  }
+  const auth = transport ? { mode: transport, canAccessPrivate: transport !== "public-rest" } : await detectGitHubAuthStatus();
+  try {
+    let resolvedRef = target.ref;
+    if (!resolvedRef) {
+      const repoInfo = await requestGitHubJson(`repos/${target.owner}/${target.repo}`, { signal, transport: auth.mode, fetchImpl });
+      resolvedRef = repoInfo?.default_branch || "main";
+    }
+    const treeData = await requestGitHubJson(
+      `repos/${target.owner}/${target.repo}/git/trees/${encodeURIComponent(resolvedRef)}?recursive=1`,
+      { signal, transport: auth.mode, fetchImpl }
+    );
+    const files = /* @__PURE__ */ new Map();
+    const dirs = /* @__PURE__ */ new Set([""]);
+    const childrenByDir = /* @__PURE__ */ new Map();
+    const ensureDir = (dirRel) => {
+      if (!childrenByDir.has(dirRel)) childrenByDir.set(dirRel, /* @__PURE__ */ new Map());
+      dirs.add(dirRel);
+    };
+    ensureDir("");
+    for (const item of treeData?.tree ?? []) {
+      if (!item || typeof item.path !== "string") continue;
+      const rel = normalizeRel(item.path);
+      if (!rel) continue;
+      const parts = rel.split("/");
+      let cur = "";
+      for (let i = 0; i < parts.length - 1; i += 1) {
+        const parent2 = cur;
+        const seg = parts[i];
+        cur = cur ? `${cur}/${seg}` : seg;
+        ensureDir(parent2);
+        ensureDir(cur);
+        childrenByDir.get(parent2).set(seg, { name: seg, type: "directory" });
+      }
+      const parent = parts.slice(0, -1).join("/");
+      const base = parts[parts.length - 1];
+      ensureDir(parent);
+      if (item.type === "tree") {
+        ensureDir(rel);
+        childrenByDir.get(parent).set(base, { name: base, type: "directory" });
+      } else if (item.type === "blob") {
+        files.set(rel, { sha: item.sha, size: Number(item.size ?? 0) });
+        childrenByDir.get(parent).set(base, { name: base, type: "file" });
+      }
+    }
+    const entry = {
+      target,
+      resolvedRef,
+      fetchedAt: Date.now(),
+      files,
+      dirs,
+      childrenByDir,
+      authMode: auth.mode
+    };
+    if (treeCache.size >= TREE_CACHE_MAX) {
+      const oldestKey = treeCache.keys().next().value;
+      treeCache.delete(oldestKey);
+    }
+    treeCache.set(cacheKey, entry);
+    return entry;
+  } catch (err) {
+    throw new Error(buildErrorHint(target, auth, err));
+  }
+}
+function clearGitHubCache(workspaceId = null) {
+  if (!workspaceId) {
+    treeCache.clear();
+    blobCache.clear();
+    return;
+  }
+  treeCache.delete(workspaceId);
+}
+async function probeRemoteBmadQuick(rawTarget, options = {}) {
+  const target = typeof rawTarget === "string" ? parseGitHubWorkspace(rawTarget) : rawTarget;
+  if (!target) return "none";
+  try {
+    const io = await createGitHubIo(target, { cacheTtlSec: 300, ...options });
+    const cfgStat = await io.stat("_bmad/config.toml");
+    if (cfgStat.ok && cfgStat.isFile) {
+      const text = await io.read("_bmad/config.toml");
+      if (/output_folder\s*=/.test(text)) return "v7";
+      for (const rel of ["_bmad/custom/config.toml", "_bmad/custom/config.user.toml"]) {
+        const s = await io.stat(rel);
+        if (s.ok && s.isFile && /output_folder\s*=/.test(await io.read(rel))) return "v7";
+      }
+      return "v6";
+    }
+    const v6 = await io.stat("_bmad-output/implementation-artifacts/sprint-status.yaml");
+    if (v6.ok && v6.isFile) return "v6";
+  } catch {
+  }
+  return "none";
+}
+async function createGitHubIo(rawTarget, {
+  cacheTtlSec = 30,
+  forceRefresh = false,
+  signal,
+  fetchImpl = fetch,
+  transport = null
+} = {}) {
+  const target = typeof rawTarget === "string" ? parseGitHubWorkspace(rawTarget) : rawTarget;
+  if (!target) throw new Error(`Invalid GitHub workspace: ${rawTarget}`);
+  const tree = await loadRepoTree(target, { cacheTtlSec, forceRefresh, signal, fetchImpl, transport });
+  const authMode = tree.authMode;
+  return {
+    rootDir: target.id,
+    kind: "github",
+    target,
+    resolvedRef: tree.resolvedRef,
+    authMode,
+    absPath(relPath) {
+      const rel = normalizeRel(relPath);
+      return `https://github.com/${target.owner}/${target.repo}/blob/${encodeURIComponent(tree.resolvedRef)}/${rel}`;
+    },
+    async stat(relPath, sig) {
+      if (sig?.aborted) return { ok: false, code: "ABORTED" };
+      const rel = normalizeRel(relPath);
+      if (tree.dirs.has(rel)) {
+        return { ok: true, isDirectory: true, isFile: false, mtimeMs: tree.fetchedAt };
+      }
+      if (tree.files.has(rel)) {
+        return { ok: true, isDirectory: false, isFile: true, mtimeMs: tree.fetchedAt };
+      }
+      return { ok: false, code: "ENOENT" };
+    },
+    async list(relPath, sig) {
+      if (sig?.aborted) throw new Error("Aborted");
+      const rel = normalizeRel(relPath);
+      const map2 = tree.childrenByDir.get(rel);
+      if (!map2) {
+        const err = new Error(`ENOENT: ${rel}`);
+        err.code = "ENOENT";
+        throw err;
+      }
+      return [...map2.values()];
+    },
+    async read(relPath, sig) {
+      if (sig?.aborted) throw new Error("Aborted");
+      const rel = normalizeRel(relPath);
+      const fileMeta = tree.files.get(rel);
+      if (!fileMeta) {
+        const err = new Error(`ENOENT: ${rel}`);
+        err.code = "ENOENT";
+        throw err;
+      }
+      const blobKey = `${target.owner}/${target.repo}:${fileMeta.sha}`;
+      if (blobCache.has(blobKey)) {
+        return blobCache.get(blobKey);
+      }
+      let text = null;
+      if (authMode === "public-rest") {
+        const rawUrl = `https://raw.githubusercontent.com/${target.owner}/${target.repo}/${encodeURIComponent(tree.resolvedRef)}/${rel.split("/").map(encodeURIComponent).join("/")}`;
+        const res = await fetchImpl(rawUrl, { signal: sig });
+        if (res.ok) {
+          text = await res.text();
+        }
+      }
+      if (text == null) {
+        const blob = await requestGitHubJson(
+          `repos/${target.owner}/${target.repo}/git/blobs/${fileMeta.sha}`,
+          { signal: sig, transport: authMode, fetchImpl }
+        );
+        if (blob?.encoding === "base64" && typeof blob.content === "string") {
+          text = Buffer.from(blob.content.replace(/\n/g, ""), "base64").toString("utf8");
+        } else if (typeof blob?.content === "string") {
+          text = blob.content;
+        } else {
+          throw new Error(`Unsupported GitHub blob encoding for ${rel}`);
+        }
+      }
+      if (blobCache.size > 400) {
+        const firstKey = blobCache.keys().next().value;
+        blobCache.delete(firstKey);
+      }
+      blobCache.set(blobKey, text);
+      return text;
+    }
+  };
+}
+
 // src/core/serialize.js
 import path2 from "node:path";
 var SEVERITY_RANK = Object.fromEntries(SEVERITY.map((s, i) => [s, i]));
@@ -37813,6 +38164,16 @@ function toFileUrl(absPath) {
 }
 function resolveFile(rootDir, relPath) {
   if (!rootDir || !relPath) return { path: relPath ?? null, absPath: null, fileUri: null };
+  const gh = parseGitHubWorkspace(rootDir);
+  if (gh) {
+    const cleanRel = String(relPath).replace(/^\/+/, "");
+    return {
+      path: cleanRel,
+      absPath: cleanRel,
+      fileUri: null,
+      webUrl: `https://github.com/${gh.owner}/${gh.repo}/blob/${encodeURIComponent(gh.ref || "HEAD")}/${cleanRel}`
+    };
+  }
   const absPath = path2.resolve(rootDir, relPath);
   return { path: relPath, absPath, fileUri: toFileUrl(absPath) };
 }
@@ -38051,10 +38412,16 @@ function serializeProject(scanResult, rootDir = null, selectedSlug = null) {
     requirements: init.health.requirements,
     nextLabel: init.next?.label ?? null
   }));
+  const gh = rootDir ? parseGitHubWorkspace(rootDir) : null;
+  const workspacePath = gh ? gh.id : rootDir ? path2.resolve(rootDir) : null;
+  const workspaceName = gh ? gh.displayName : rootDir ? path2.basename(path2.resolve(rootDir)) : null;
   return {
     scannedAt: (/* @__PURE__ */ new Date()).toISOString(),
-    workspacePath: rootDir ? path2.resolve(rootDir) : null,
-    workspaceName: rootDir ? path2.basename(path2.resolve(rootDir)) : null,
+    workspacePath,
+    workspaceName,
+    workspaceKind: gh ? "github" : "local",
+    remoteRef: gh ? gh.ref ?? null : null,
+    remoteWebUrl: gh ? gh.webUrl : null,
     version: scanResult.version,
     config: {
       outputFolder: scanResult.config?.outputFolder ?? null,
@@ -38141,6 +38508,11 @@ var DEFAULT_SETTINGS = Object.freeze({
     staleAgentTimeoutSec: 120,
     autoSyncModelContext: true
   },
+  remote: {
+    enableGitHubProjects: true,
+    autoDiscoverGitHub: true,
+    cacheTtlSec: 30
+  },
   ui: {
     defaultAskMode: "current",
     // 'current' | 'new' | 'copy'
@@ -38180,6 +38552,17 @@ function expandUserPath(rawPath) {
   }
   return path3.resolve(s);
 }
+function normalizeWorkspaceId(rawPath) {
+  if (typeof rawPath !== "string") return "";
+  const gh = parseGitHubWorkspace(rawPath);
+  if (gh) return gh.id;
+  return expandUserPath(rawPath);
+}
+function workspaceDisplayName(workspaceId) {
+  const gh = parseGitHubWorkspace(workspaceId);
+  if (gh) return gh.displayName;
+  return path3.basename(path3.resolve(workspaceId));
+}
 function isUnexpandedPlaceholder(value) {
   return !value || value.includes("${");
 }
@@ -38217,25 +38600,33 @@ function normalizeSettings(raw) {
   const input2 = raw && typeof raw === "object" ? raw : {};
   const hooksIn = input2.hooks && typeof input2.hooks === "object" ? input2.hooks : {};
   const liveIn = input2.live && typeof input2.live === "object" ? input2.live : {};
+  const remoteIn = input2.remote && typeof input2.remote === "object" ? input2.remote : {};
   const uiIn = input2.ui && typeof input2.ui === "object" ? input2.ui : {};
   const wsIn = input2.workspaces && typeof input2.workspaces === "object" ? input2.workspaces : {};
   const pollRaw = Number(liveIn.pollIntervalMs);
   const pollIntervalMs = Number.isFinite(pollRaw) && pollRaw >= 0 && pollRaw <= 6e4 ? Math.round(pollRaw) : DEFAULT_SETTINGS.live.pollIntervalMs;
   const staleRaw = Number(liveIn.staleAgentTimeoutSec);
   const staleAgentTimeoutSec = Number.isFinite(staleRaw) && staleRaw >= 15 && staleRaw <= 3600 ? Math.round(staleRaw) : DEFAULT_SETTINGS.live.staleAgentTimeoutSec;
+  const cacheTtlRaw = Number(remoteIn.cacheTtlSec);
+  const cacheTtlSec = Number.isFinite(cacheTtlRaw) && cacheTtlRaw >= 10 && cacheTtlRaw <= 600 ? Math.round(cacheTtlRaw) : DEFAULT_SETTINGS.remote.cacheTtlSec;
   const checks = Array.isArray(hooksIn.stopGuardrailChecks) ? hooksIn.stopGuardrailChecks.filter((c) => typeof c === "string" && VALID_CHECKS.has(c)) : [...DEFAULT_SETTINGS.hooks.stopGuardrailChecks];
-  const pinned = Array.isArray(wsIn.pinned) ? [...new Set(wsIn.pinned.filter((p) => typeof p === "string" && p.trim()).map((p) => path3.resolve(p.trim())))] : [];
-  const discovered = Array.isArray(wsIn.discovered) ? wsIn.discovered.filter((d) => d && typeof d.path === "string" && d.path.trim()).map((d) => ({
-    path: path3.resolve(d.path.trim()),
-    name: typeof d.name === "string" && d.name.trim() ? d.name.trim() : path3.basename(path3.resolve(d.path.trim())),
-    lastSeenAt: typeof d.lastSeenAt === "string" ? d.lastSeenAt : (/* @__PURE__ */ new Date()).toISOString(),
-    bmadVersion: typeof d.bmadVersion === "string" ? d.bmadVersion : null
-  })).slice(0, 30) : [];
+  const pinned = Array.isArray(wsIn.pinned) ? [...new Set(wsIn.pinned.filter((p) => typeof p === "string" && p.trim()).map((p) => normalizeWorkspaceId(p)).filter(Boolean))] : [];
+  const discovered = Array.isArray(wsIn.discovered) ? wsIn.discovered.filter((d) => d && typeof d.path === "string" && d.path.trim()).map((d) => {
+    const normId = normalizeWorkspaceId(d.path);
+    return {
+      path: normId,
+      name: typeof d.name === "string" && d.name.trim() ? d.name.trim() : workspaceDisplayName(normId),
+      kind: parseGitHubWorkspace(normId) ? "github" : "local",
+      lastSeenAt: typeof d.lastSeenAt === "string" ? d.lastSeenAt : (/* @__PURE__ */ new Date()).toISOString(),
+      bmadVersion: typeof d.bmadVersion === "string" ? d.bmadVersion : null
+    };
+  }).filter((d) => Boolean(d.path)).slice(0, 30) : [];
   const selectedInitMap = {};
   if (wsIn.selectedInitiativeByWorkspace && typeof wsIn.selectedInitiativeByWorkspace === "object") {
     for (const [k, v] of Object.entries(wsIn.selectedInitiativeByWorkspace)) {
       if (typeof k === "string" && typeof v === "string" && v.trim()) {
-        selectedInitMap[path3.resolve(k)] = v.trim();
+        const normKey = normalizeWorkspaceId(k);
+        if (normKey) selectedInitMap[normKey] = v.trim();
       }
     }
   }
@@ -38252,6 +38643,11 @@ function normalizeSettings(raw) {
       staleAgentTimeoutSec,
       autoSyncModelContext: typeof liveIn.autoSyncModelContext === "boolean" ? liveIn.autoSyncModelContext : DEFAULT_SETTINGS.live.autoSyncModelContext
     },
+    remote: {
+      enableGitHubProjects: typeof remoteIn.enableGitHubProjects === "boolean" ? remoteIn.enableGitHubProjects : DEFAULT_SETTINGS.remote.enableGitHubProjects,
+      autoDiscoverGitHub: typeof remoteIn.autoDiscoverGitHub === "boolean" ? remoteIn.autoDiscoverGitHub : DEFAULT_SETTINGS.remote.autoDiscoverGitHub,
+      cacheTtlSec
+    },
     ui: {
       defaultAskMode: VALID_ASK_MODES.has(uiIn.defaultAskMode) ? uiIn.defaultAskMode : DEFAULT_SETTINGS.ui.defaultAskMode,
       showIgnoredNotes: typeof uiIn.showIgnoredNotes === "boolean" ? uiIn.showIgnoredNotes : DEFAULT_SETTINGS.ui.showIgnoredNotes,
@@ -38260,7 +38656,7 @@ function normalizeSettings(raw) {
     workspaces: {
       pinned,
       discovered,
-      selectedWorkspace: typeof wsIn.selectedWorkspace === "string" && wsIn.selectedWorkspace.trim() ? path3.resolve(wsIn.selectedWorkspace.trim()) : null,
+      selectedWorkspace: typeof wsIn.selectedWorkspace === "string" && wsIn.selectedWorkspace.trim() ? normalizeWorkspaceId(wsIn.selectedWorkspace) : null,
       selectedInitiativeByWorkspace: selectedInitMap
     }
   };
@@ -38282,6 +38678,7 @@ function updateSettings(dataDir, patch) {
   const merged = {
     hooks: { ...current.hooks, ...p.hooks ?? {} },
     live: { ...current.live, ...p.live ?? {} },
+    remote: { ...current.remote, ...p.remote ?? {} },
     ui: { ...current.ui, ...p.ui ?? {} },
     workspaces: {
       ...current.workspaces,
@@ -38296,14 +38693,16 @@ function updateSettings(dataDir, patch) {
 }
 function recordWorkspace(dataDir, workspacePath, { bmadVersion = null, selectIfEmpty = false, pin = false } = {}) {
   if (!workspacePath || typeof workspacePath !== "string") return loadSettings(dataDir);
-  const resolved = path3.resolve(workspacePath);
+  const resolved = normalizeWorkspaceId(workspacePath);
+  if (!resolved) return loadSettings(dataDir);
   const current = loadSettings(dataDir);
   const now = (/* @__PURE__ */ new Date()).toISOString();
   const existing = current.workspaces.discovered.find((w) => w.path === resolved);
   const rest = current.workspaces.discovered.filter((w) => w.path !== resolved);
   const updatedEntry = {
     path: resolved,
-    name: path3.basename(resolved),
+    name: workspaceDisplayName(resolved),
+    kind: parseGitHubWorkspace(resolved) ? "github" : "local",
     lastSeenAt: now,
     bmadVersion: bmadVersion ?? existing?.bmadVersion ?? null
   };
@@ -38317,7 +38716,7 @@ function recordWorkspace(dataDir, workspacePath, { bmadVersion = null, selectIfE
   return saveSettings(dataDir, current);
 }
 function removeWorkspace(dataDir, workspacePath) {
-  const resolved = path3.resolve(workspacePath);
+  const resolved = normalizeWorkspaceId(workspacePath);
   const current = loadSettings(dataDir);
   current.workspaces.pinned = current.workspaces.pinned.filter((p) => p !== resolved);
   current.workspaces.discovered = current.workspaces.discovered.filter((d) => d.path !== resolved);
@@ -38331,7 +38730,8 @@ function listKnownWorkspaces(settings) {
   for (const p of settings.workspaces.pinned) {
     seen.set(p, {
       path: p,
-      name: path3.basename(p),
+      name: workspaceDisplayName(p),
+      kind: parseGitHubWorkspace(p) ? "github" : "local",
       pinned: true,
       lastSeenAt: null,
       bmadVersion: null
@@ -38341,7 +38741,8 @@ function listKnownWorkspaces(settings) {
     const prev = seen.get(d.path);
     seen.set(d.path, {
       path: d.path,
-      name: d.name || path3.basename(d.path),
+      name: d.name || workspaceDisplayName(d.path),
+      kind: d.kind ?? (parseGitHubWorkspace(d.path) ? "github" : "local"),
       pinned: prev?.pinned ?? false,
       lastSeenAt: d.lastSeenAt,
       bmadVersion: d.bmadVersion ?? prev?.bmadVersion ?? null
@@ -38575,28 +38976,45 @@ function detectBmadQuick(dirPath) {
   }
   return "none";
 }
-function extractPathsFromJson(value, out, depth = 0) {
+function maybeCollectGitHubCandidate(raw, githubOut, keyHint = "") {
+  if (typeof raw !== "string") return;
+  const s = raw.trim();
+  if (!s) return;
+  const explicit = /^https?:\/\/github\.com\//i.test(s) || /^github:/i.test(s) || /^git@github\.com:/i.test(s);
+  const keySuggestsRepo = /repo|github|resource/i.test(keyHint);
+  if (!explicit && !keySuggestsRepo) return;
+  const parsed = parseGitHubWorkspace(s);
+  if (parsed) {
+    githubOut.set(parsed.id, parsed);
+  }
+}
+function extractCandidatesFromJson(value, localOut, githubOut, depth = 0, keyHint = "") {
   if (depth > 8 || value == null) return;
   if (typeof value === "string") {
     const candidate = tryFileUriToPath(value);
     if (candidate && isExistingDir(candidate)) {
-      out.add(candidate);
+      localOut.add(candidate);
+    } else if (githubOut) {
+      maybeCollectGitHubCandidate(value, githubOut, keyHint);
     }
     return;
   }
   if (Array.isArray(value)) {
-    for (const item of value) extractPathsFromJson(item, out, depth + 1);
+    for (const item of value) extractCandidatesFromJson(item, localOut, githubOut, depth + 1, keyHint);
     return;
   }
   if (typeof value === "object") {
+    if (githubOut && value.type === "github/repo" && typeof value.resource === "string") {
+      maybeCollectGitHubCandidate(value.resource, githubOut, "github_repo");
+    }
     for (const [k, v] of Object.entries(value)) {
       const fromKey = tryFileUriToPath(k);
-      if (fromKey && isExistingDir(fromKey)) out.add(fromKey);
-      extractPathsFromJson(v, out, depth + 1);
+      if (fromKey && isExistingDir(fromKey)) localOut.add(fromKey);
+      extractCandidatesFromJson(v, localOut, githubOut, depth + 1, k);
     }
   }
 }
-function discoverFromProjectConfigs(geminiDir, out) {
+function discoverFromProjectConfigs(geminiDir, localOut, githubOut) {
   const projectsDir = path5.join(geminiDir, "config", "projects");
   if (!isExistingDir(projectsDir)) return;
   try {
@@ -38605,19 +39023,19 @@ function discoverFromProjectConfigs(geminiDir, out) {
       if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
       try {
         const parsed = JSON.parse(fs3.readFileSync(path5.join(projectsDir, entry.name), "utf8"));
-        extractPathsFromJson(parsed, out);
+        extractCandidatesFromJson(parsed, localOut, githubOut);
       } catch {
       }
     }
   } catch {
   }
 }
-function discoverFromCliMetadataCache(geminiDir, out) {
+function discoverFromCliMetadataCache(geminiDir, localOut, githubOut) {
   const cacheFile = path5.join(geminiDir, "antigravity-cli", "cache", "conversation_metadata.json");
   try {
     if (!fs3.existsSync(cacheFile)) return;
     const parsed = JSON.parse(fs3.readFileSync(cacheFile, "utf8"));
-    extractPathsFromJson(parsed, out);
+    extractCandidatesFromJson(parsed, localOut, githubOut);
   } catch {
   }
 }
@@ -38633,7 +39051,7 @@ function defaultAppSupportDirs() {
   }
   return dirs;
 }
-async function discoverFromAppGlobalStorage(appDirs, out) {
+async function discoverFromAppGlobalStorage(appDirs, localOut) {
   for (const appDir of appDirs) {
     const globalStorage = path5.join(appDir, "User", "globalStorage");
     if (!isExistingDir(globalStorage)) continue;
@@ -38641,7 +39059,7 @@ async function discoverFromAppGlobalStorage(appDirs, out) {
     try {
       if (fs3.existsSync(storageJson)) {
         const parsed = JSON.parse(fs3.readFileSync(storageJson, "utf8"));
-        extractPathsFromJson(parsed, out);
+        extractCandidatesFromJson(parsed, localOut, null);
       }
     } catch {
     }
@@ -38657,7 +39075,7 @@ async function discoverFromAppGlobalStorage(appDirs, out) {
               "SELECT value FROM ItemTable WHERE key = 'history.recentlyOpenedPathsList' LIMIT 1"
             ).get();
             if (typeof row?.value === "string" && row.value.trim()) {
-              extractPathsFromJson(JSON.parse(row.value), out);
+              extractCandidatesFromJson(JSON.parse(row.value), localOut, null);
             }
           } finally {
             db.close();
@@ -38668,7 +39086,7 @@ async function discoverFromAppGlobalStorage(appDirs, out) {
     }
   }
 }
-async function discoverFromConversationDb(dbPath, out) {
+async function discoverFromConversationDb(dbPath, localOut, githubOut) {
   if (!fs3.existsSync(dbPath)) return;
   try {
     const sqlite = await import("node:sqlite");
@@ -38684,10 +39102,11 @@ async function discoverFromConversationDb(dbPath, out) {
         if (typeof raw !== "string" || !raw.trim()) continue;
         try {
           const parsed = JSON.parse(raw);
-          extractPathsFromJson(parsed, out);
+          extractCandidatesFromJson(parsed, localOut, githubOut);
         } catch {
           const single = tryFileUriToPath(raw);
-          if (single && isExistingDir(single)) out.add(single);
+          if (single && isExistingDir(single)) localOut.add(single);
+          else if (githubOut) maybeCollectGitHubCandidate(raw, githubOut, "workspace_uris");
         }
       }
     } finally {
@@ -38699,26 +39118,56 @@ async function discoverFromConversationDb(dbPath, out) {
 async function discoverAntigravityWorkspaces(options = {}) {
   const geminiDir = options.geminiDir ? path5.resolve(options.geminiDir) : path5.join(os2.homedir(), ".gemini");
   const appDirs = Array.isArray(options.appSupportDirs) ? options.appSupportDirs : options.geminiDir ? [] : defaultAppSupportDirs();
-  const candidates = /* @__PURE__ */ new Set();
-  discoverFromProjectConfigs(geminiDir, candidates);
-  discoverFromCliMetadataCache(geminiDir, candidates);
-  await discoverFromConversationDb(path5.join(geminiDir, "antigravity", "conversation_summaries.db"), candidates);
-  await discoverFromConversationDb(path5.join(geminiDir, "antigravity-cli", "conversation_summaries.db"), candidates);
-  await discoverFromAppGlobalStorage(appDirs, candidates);
+  const includeGitHub = options.includeGitHub !== false;
+  const localCandidates = /* @__PURE__ */ new Set();
+  const githubCandidates = /* @__PURE__ */ new Map();
+  discoverFromProjectConfigs(geminiDir, localCandidates, includeGitHub ? githubCandidates : null);
+  discoverFromCliMetadataCache(geminiDir, localCandidates, includeGitHub ? githubCandidates : null);
+  await discoverFromConversationDb(
+    path5.join(geminiDir, "antigravity", "conversation_summaries.db"),
+    localCandidates,
+    includeGitHub ? githubCandidates : null
+  );
+  await discoverFromConversationDb(
+    path5.join(geminiDir, "antigravity-cli", "conversation_summaries.db"),
+    localCandidates,
+    includeGitHub ? githubCandidates : null
+  );
+  await discoverFromAppGlobalStorage(appDirs, localCandidates);
   const found = [];
-  for (const dirPath of candidates) {
+  for (const dirPath of localCandidates) {
     const bmadVersion = detectBmadQuick(dirPath);
     if (bmadVersion !== "none") {
       found.push({
         path: dirPath,
         name: path5.basename(dirPath),
+        kind: "local",
         bmadVersion,
         source: "antigravity"
       });
     }
   }
+  if (includeGitHub && githubCandidates.size > 0) {
+    const remoteTargets = [...githubCandidates.values()].slice(0, 12);
+    const probed = await mapLimit(remoteTargets, 4, async (target) => {
+      const bmadVersion = await probeRemoteBmadQuick(target, options.githubProbeOptions);
+      return { target, bmadVersion };
+    });
+    for (const { target, bmadVersion } of probed) {
+      if (bmadVersion !== "none") {
+        found.push({
+          path: target.id,
+          name: target.displayName,
+          kind: "github",
+          bmadVersion,
+          source: "antigravity-github"
+        });
+      }
+    }
+  }
   found.sort((a, b) => {
     if (a.bmadVersion !== b.bmadVersion) return a.bmadVersion === "v7" ? -1 : 1;
+    if (a.kind !== b.kind) return a.kind === "local" ? -1 : 1;
     return a.name.localeCompare(b.name);
   });
   return found;
@@ -38776,28 +39225,42 @@ function existsDirSync(p) {
     return false;
   }
 }
+function isWorkspaceReachableSync(wsId, settings) {
+  if (!wsId) return false;
+  if (parseGitHubWorkspace(wsId)) {
+    return Boolean(settings.remote?.enableGitHubProjects);
+  }
+  return existsDirSync(wsId);
+}
 async function syncDiscoveredWorkspaces(dataDir, {
   force = false,
   mcpRoots = [],
-  geminiDir = void 0
+  geminiDir = void 0,
+  githubProbeOptions = void 0
 } = {}) {
-  const cacheKey = `${dataDir}::${geminiDir ?? ""}`;
+  const settings = loadSettings(dataDir);
+  const includeGitHub = Boolean(settings.remote?.enableGitHubProjects && settings.remote?.autoDiscoverGitHub);
+  const cacheKey = `${dataDir}::${geminiDir ?? ""}::${includeGitHub ? "gh" : "local"}`;
   const now = Date.now();
   if (!force && now - (lastDiscoveryByDataDir.get(cacheKey) ?? 0) < DISCOVERY_TTL_MS) {
     return { discoveredCount: 0, found: [] };
   }
   lastDiscoveryByDataDir.set(cacheKey, now);
-  const found = await discoverAntigravityWorkspaces({ geminiDir });
+  const found = await discoverAntigravityWorkspaces({
+    geminiDir,
+    includeGitHub,
+    githubProbeOptions
+  });
   const extraCandidates = [...mcpRoots ?? []];
   if (existsDirSync(process.cwd())) extraCandidates.push(process.cwd());
-  const seen = new Set(found.map((f) => path6.resolve(f.path)));
+  const seen = new Set(found.map((f) => normalizeWorkspaceId(f.path)));
   for (const raw of extraCandidates) {
     const abs = expandUserPath(raw);
     if (!abs || seen.has(abs) || !existsDirSync(abs)) continue;
     const ver = detectBmadQuick(abs);
     if (ver !== "none") {
       seen.add(abs);
-      found.push({ path: abs, name: path6.basename(abs), bmadVersion: ver, source: "root" });
+      found.push({ path: abs, name: path6.basename(abs), kind: "local", bmadVersion: ver, source: "root" });
     }
   }
   for (const item of found) {
@@ -38809,6 +39272,9 @@ async function syncDiscoveredWorkspaces(dataDir, {
   return { discoveredCount: found.length, found };
 }
 function scanAndRegisterFolder(dataDir, rawFolderPath, { maxDepth = 3 } = {}) {
+  if (parseGitHubWorkspace(rawFolderPath)) {
+    throw new Error('Scan Folder is for local parent directories (like ~/projects). To open a GitHub repo, click "Open Workspace".');
+  }
   const expanded = expandUserPath(rawFolderPath);
   if (!expanded) throw new Error("Please enter a folder path to scan.");
   const found = scanDirectoryForBmad(expanded, { maxDepth });
@@ -38826,17 +39292,17 @@ function scanAndRegisterFolder(dataDir, rawFolderPath, { maxDepth = 3 } = {}) {
 }
 function resolveWorkspacePath(explicitPath, settings, mcpRoots = []) {
   if (explicitPath && typeof explicitPath === "string" && explicitPath.trim()) {
-    const abs = expandUserPath(explicitPath);
-    if (abs && existsDirSync(abs)) return abs;
+    const norm = normalizeWorkspaceId(explicitPath);
+    if (norm && isWorkspaceReachableSync(norm, settings)) return norm;
   }
-  if (settings.workspaces.selectedWorkspace && existsDirSync(settings.workspaces.selectedWorkspace)) {
+  if (settings.workspaces.selectedWorkspace && isWorkspaceReachableSync(settings.workspaces.selectedWorkspace, settings)) {
     return settings.workspaces.selectedWorkspace;
   }
   const known = listKnownWorkspaces(settings);
-  const preferred = known.find((ws) => ws.bmadVersion === "v7" && existsDirSync(ws.path));
+  const preferred = known.find((ws) => ws.bmadVersion === "v7" && isWorkspaceReachableSync(ws.path, settings));
   if (preferred) return preferred.path;
   for (const ws of known) {
-    if (existsDirSync(ws.path)) return ws.path;
+    if (isWorkspaceReachableSync(ws.path, settings)) return ws.path;
   }
   for (const root of mcpRoots ?? []) {
     const abs = expandUserPath(root);
@@ -38848,6 +39314,25 @@ function resolveWorkspacePath(explicitPath, settings, mcpRoots = []) {
   }
   return null;
 }
+async function scanWorkspaceById(wsId, settings, { forceRefresh = false, githubOptions = void 0 } = {}) {
+  const gh = parseGitHubWorkspace(wsId);
+  if (gh) {
+    if (!settings.remote?.enableGitHubProjects) {
+      throw new Error('Remote GitHub projects are disabled in Settings. Enable "Remote GitHub projects" in the Settings tab to inspect GitHub repositories.');
+    }
+    if (forceRefresh) clearGitHubCache(gh.id);
+    const io2 = await createGitHubIo(gh, {
+      cacheTtlSec: settings.remote?.cacheTtlSec ?? 30,
+      forceRefresh,
+      ...githubOptions ?? {}
+    });
+    const scan2 = await scanProject(io2);
+    return { scan: scan2, resolvedRef: io2.resolvedRef, kind: "github" };
+  }
+  const io = createNodeIo(wsId);
+  const scan = await scanProject(io);
+  return { scan, resolvedRef: null, kind: "local" };
+}
 async function loadBoardSnapshot({
   dataDir,
   workspacePath = null,
@@ -38856,47 +39341,86 @@ async function loadBoardSnapshot({
   mcpRoots = [],
   includePortfolio = true,
   forceDiscover = false,
-  geminiDir = void 0
+  forceRefresh = false,
+  geminiDir = void 0,
+  githubOptions = void 0
 } = {}) {
   await syncDiscoveredWorkspaces(dataDir, {
     force: forceDiscover,
     mcpRoots,
-    geminiDir
+    geminiDir,
+    githubProbeOptions: githubOptions
   });
   let settings = loadSettings(dataDir);
   const resolvedWs = resolveWorkspacePath(workspacePath, settings, mcpRoots);
+  const remoteStatus = await detectGitHubAuthStatus({ force: forceRefresh });
   let project = null;
+  let remoteError = null;
   if (resolvedWs) {
-    const io = createNodeIo(resolvedWs);
-    const scan = await scanProject(io);
-    const rememberedSlug = initiativeSlug ?? settings.workspaces.selectedInitiativeByWorkspace[resolvedWs] ?? null;
-    project = serializeProject(scan, resolvedWs, rememberedSlug);
-    if (scan.version !== "none") {
-      settings = recordWorkspace(dataDir, resolvedWs, {
-        bmadVersion: scan.version,
-        selectIfEmpty: true
+    try {
+      const { scan, resolvedRef, kind } = await scanWorkspaceById(resolvedWs, settings, {
+        forceRefresh,
+        githubOptions
       });
-    }
-    const expandedExplicit = workspacePath ? expandUserPath(workspacePath) : null;
-    if (expandedExplicit && expandedExplicit === resolvedWs) {
-      settings = updateSettings(dataDir, {
-        workspaces: {
-          selectedWorkspace: resolvedWs,
-          ...initiativeSlug ? { selectedInitiativeByWorkspace: { [resolvedWs]: initiativeSlug } } : {}
-        }
-      });
-    } else if (initiativeSlug && resolvedWs) {
-      settings = updateSettings(dataDir, {
-        workspaces: {
-          selectedInitiativeByWorkspace: { [resolvedWs]: initiativeSlug }
-        }
-      });
+      const rememberedSlug = initiativeSlug ?? settings.workspaces.selectedInitiativeByWorkspace[resolvedWs] ?? null;
+      project = serializeProject(scan, resolvedWs, rememberedSlug);
+      if (kind === "github" && resolvedRef) {
+        project.remoteRef = resolvedRef;
+      }
+      if (scan.version !== "none") {
+        settings = recordWorkspace(dataDir, resolvedWs, {
+          bmadVersion: scan.version,
+          selectIfEmpty: true
+        });
+      }
+      const normExplicit = workspacePath ? normalizeWorkspaceId(workspacePath) : null;
+      if (normExplicit && normExplicit === resolvedWs) {
+        settings = updateSettings(dataDir, {
+          workspaces: {
+            selectedWorkspace: resolvedWs,
+            ...initiativeSlug ? { selectedInitiativeByWorkspace: { [resolvedWs]: initiativeSlug } } : {}
+          }
+        });
+      } else if (initiativeSlug && resolvedWs) {
+        settings = updateSettings(dataDir, {
+          workspaces: {
+            selectedInitiativeByWorkspace: { [resolvedWs]: initiativeSlug }
+          }
+        });
+      }
+    } catch (err) {
+      if (workspacePath && parseGitHubWorkspace(workspacePath)) {
+        throw err;
+      }
+      remoteError = err instanceof Error ? err.message : String(err);
+      const gh = parseGitHubWorkspace(resolvedWs);
+      project = {
+        scannedAt: (/* @__PURE__ */ new Date()).toISOString(),
+        workspacePath: resolvedWs,
+        workspaceName: gh ? gh.displayName : path6.basename(resolvedWs),
+        workspaceKind: gh ? "github" : "local",
+        remoteRef: gh?.ref ?? null,
+        remoteWebUrl: gh?.webUrl ?? null,
+        version: "none",
+        config: { outputFolder: null, activeInitiative: null },
+        programs: [],
+        selectedInitiative: null,
+        summaries: [],
+        initiatives: [],
+        unreadable: [],
+        statusOrder: [],
+        knownStatus: [],
+        buckets: {}
+      };
     }
   } else {
     project = {
       scannedAt: (/* @__PURE__ */ new Date()).toISOString(),
       workspacePath: null,
       workspaceName: null,
+      workspaceKind: "local",
+      remoteRef: null,
+      remoteWebUrl: null,
       version: "none",
       config: { outputFolder: null, activeInitiative: null },
       programs: [],
@@ -38912,24 +39436,26 @@ async function loadBoardSnapshot({
   const activityState = loadActivity(dataDir);
   const selectedInit = project.initiatives.find((i) => i.slug === project.selectedInitiative) ?? project.initiatives[0] ?? null;
   const live = computeLiveOverlay(activityState, selectedInit, {
-    workspacePath: resolvedWs,
+    workspacePath: project.workspaceKind === "local" ? resolvedWs : null,
     staleTimeoutSec: settings.live.staleAgentTimeoutSec
   });
   const globalLive = computeLiveOverlay(activityState, null, {
     workspacePath: null,
     staleTimeoutSec: settings.live.staleAgentTimeoutSec
   });
-  const portfolio = includePortfolio ? await loadPortfolioSummaries(settings, globalLive, resolvedWs, project) : [];
+  const portfolio = includePortfolio ? await loadPortfolioSummaries(settings, globalLive, resolvedWs, project, githubOptions) : [];
   return {
     view: view ?? null,
     project,
     selectedInitiative: selectedInit,
     live,
     portfolio,
-    settings
+    settings,
+    remoteStatus,
+    remoteError
   };
 }
-async function loadPortfolioSummaries(settings, globalLive, currentWs, currentProject) {
+async function loadPortfolioSummaries(settings, globalLive, currentWs, currentProject, githubOptions) {
   const known = listKnownWorkspaces(settings).slice(0, 20);
   const activeByWs = /* @__PURE__ */ new Map();
   for (const ag of globalLive.agents) {
@@ -38938,13 +39464,16 @@ async function loadPortfolioSummaries(settings, globalLive, currentWs, currentPr
     activeByWs.set(key, (activeByWs.get(key) ?? 0) + 1);
   }
   const results = await Promise.all(known.map(async (ws) => {
-    const abs = path6.resolve(ws.path);
-    const exists = existsDirSync(abs);
-    const activeAgents = activeByWs.get(abs) ?? 0;
+    const gh = parseGitHubWorkspace(ws.path);
+    const id = gh ? gh.id : path6.resolve(ws.path);
+    const kind = gh ? "github" : "local";
+    const exists = gh ? Boolean(settings.remote?.enableGitHubProjects) : existsDirSync(id);
+    const activeAgents = gh ? 0 : activeByWs.get(id) ?? 0;
     if (!exists) {
       return {
-        path: abs,
+        path: id,
         name: ws.name,
+        kind,
         pinned: ws.pinned,
         exists: false,
         version: ws.bmadVersion ?? "none",
@@ -38955,15 +39484,22 @@ async function loadPortfolioSummaries(settings, globalLive, currentWs, currentPr
         settled: 0,
         tickets: 0,
         activeInitiative: null,
-        selected: abs === currentWs
+        selected: id === currentWs
       };
     }
     try {
-      const proj = abs === currentWs && currentProject ? currentProject : serializeProject(await scanProject(createNodeIo(abs)), abs);
+      let proj;
+      if (id === currentWs && currentProject) {
+        proj = currentProject;
+      } else {
+        const { scan } = await scanWorkspaceById(id, settings, { githubOptions });
+        proj = serializeProject(scan, id);
+      }
       const activeInit = proj.initiatives.find((i) => i.slug === proj.selectedInitiative) ?? proj.initiatives[0] ?? null;
       return {
-        path: abs,
-        name: ws.name,
+        path: id,
+        name: gh ? gh.displayName : ws.name,
+        kind,
         pinned: ws.pinned,
         exists: true,
         version: proj.version,
@@ -38974,15 +39510,16 @@ async function loadPortfolioSummaries(settings, globalLive, currentWs, currentPr
         settled: activeInit?.counts.settled ?? 0,
         tickets: activeInit?.counts.tickets ?? 0,
         activeInitiative: activeInit?.slug ?? null,
-        selected: abs === currentWs
+        selected: id === currentWs
       };
     } catch {
       return {
-        path: abs,
-        name: ws.name,
+        path: id,
+        name: gh ? gh.displayName : ws.name,
+        kind,
         pinned: ws.pinned,
         exists: true,
-        version: "none",
+        version: ws.bmadVersion ?? "none",
         activeAgents,
         initiativesCount: 0,
         unfinished: 0,
@@ -38990,14 +39527,37 @@ async function loadPortfolioSummaries(settings, globalLive, currentWs, currentPr
         settled: 0,
         tickets: 0,
         activeInitiative: null,
-        selected: abs === currentWs
+        selected: id === currentWs
       };
     }
   }));
   return results;
 }
-async function readSafeFilePreview(workspacePath, relOrAbsPath) {
+async function readSafeFilePreview(workspacePath, relOrAbsPath, { settings = null, githubOptions = void 0 } = {}) {
   if (!workspacePath) throw new Error("No workspace selected.");
+  const gh = parseGitHubWorkspace(workspacePath);
+  if (gh) {
+    const cleanRel = String(relOrAbsPath ?? "").replace(/\\/g, "/").replace(/^\/+/, "");
+    if (!cleanRel || cleanRel.includes("..")) {
+      throw new Error("Invalid relative path for remote file preview.");
+    }
+    const io = await createGitHubIo(gh, {
+      cacheTtlSec: settings?.remote?.cacheTtlSec ?? 30,
+      ...githubOptions ?? {}
+    });
+    const rawText = await io.read(cleanRel);
+    const buf = Buffer.from(rawText, "utf8");
+    const truncated = buf.length > MAX_PREVIEW_BYTES;
+    return {
+      path: cleanRel,
+      absPath: cleanRel,
+      fileUri: null,
+      webUrl: io.absPath(cleanRel),
+      sizeBytes: buf.length,
+      truncated,
+      content: truncated ? buf.subarray(0, MAX_PREVIEW_BYTES).toString("utf8") : rawText
+    };
+  }
   const root = await fs4.realpath(expandUserPath(workspacePath));
   const candidate = path6.isAbsolute(relOrAbsPath) ? path6.resolve(relOrAbsPath) : path6.resolve(root, relOrAbsPath);
   const resolved = await fs4.realpath(candidate);
@@ -39467,7 +40027,8 @@ Currently worked on by: ${activeOnNext.map((a) => a.name).join(", ")}` : "") : `
         inputSchema: {
           workspacePath: external_exports.string().optional(),
           initiative: external_exports.string().optional(),
-          includePortfolio: external_exports.boolean().optional()
+          includePortfolio: external_exports.boolean().optional(),
+          forceRefresh: external_exports.boolean().optional()
         },
         annotations: { readOnlyHint: true, openWorldHint: false },
         _meta: { ui: { visibility: ["app"] } }
@@ -39481,6 +40042,7 @@ Currently worked on by: ${activeOnNext.map((a) => a.name).join(", ")}` : "") : `
             initiativeSlug: args.initiative ?? null,
             mcpRoots: roots,
             includePortfolio: args.includePortfolio !== false,
+            forceRefresh: Boolean(args.forceRefresh),
             geminiDir: opts.geminiDir
           });
           return uiOk(snapshot);
@@ -39496,7 +40058,7 @@ Currently worked on by: ${activeOnNext.map((a) => a.name).join(", ")}` : "") : `
       "bmad_ui_discover_projects",
       {
         title: "Discover Antigravity BMAD Projects",
-        description: "Force-scan Antigravity project configs and conversation metadata for BMAD v7+ workspaces.",
+        description: "Force-scan Antigravity project configs and conversation metadata for local & remote GitHub BMAD v7+ workspaces.",
         inputSchema: {},
         annotations: { readOnlyHint: true, openWorldHint: false },
         _meta: { ui: { visibility: ["app"] } }
@@ -39559,7 +40121,7 @@ Currently worked on by: ${activeOnNext.map((a) => a.name).join(", ")}` : "") : `
       "bmad_ui_select_workspace",
       {
         title: "Select BMAD Workspace",
-        description: "Switch or add/pin a BMAD project workspace in the UI (expands ~ and strips quotes).",
+        description: "Switch or add/pin a local folder or remote GitHub BMAD workspace (`owner/repo`, `owner/repo@branch`, `https://github.com/owner/repo`).",
         inputSchema: {
           workspacePath: external_exports.string(),
           pin: external_exports.boolean().optional()
@@ -39568,8 +40130,29 @@ Currently worked on by: ${activeOnNext.map((a) => a.name).join(", ")}` : "") : `
       },
       async (args) => {
         try {
+          const gh = parseGitHubWorkspace(args.workspacePath);
+          if (gh) {
+            const currentSettings = loadSettings(opts.dataDir);
+            if (!currentSettings.remote?.enableGitHubProjects) {
+              return uiFail('Remote GitHub projects are disabled in Settings. Enable "Remote GitHub projects" in the Settings tab to inspect GitHub repos.');
+            }
+            const snapshot2 = await loadBoardSnapshot({
+              dataDir: opts.dataDir,
+              workspacePath: gh.id,
+              includePortfolio: true,
+              forceRefresh: true,
+              geminiDir: opts.geminiDir
+            });
+            recordWorkspace(opts.dataDir, gh.id, {
+              bmadVersion: snapshot2.project?.version ?? null,
+              pin: Boolean(args.pin)
+            });
+            updateSettings(opts.dataDir, { workspaces: { selectedWorkspace: gh.id } });
+            snapshot2.settings = loadSettings(opts.dataDir);
+            return uiOk(snapshot2);
+          }
           const abs = expandUserPath(args.workspacePath);
-          if (!abs) return uiFail("Please enter a workspace folder path.");
+          if (!abs) return uiFail("Please enter a workspace folder path or GitHub owner/repo.");
           if (!fs5.existsSync(abs) || !fs5.statSync(abs).isDirectory()) {
             return uiFail(`Directory not found: ${abs}`);
           }
@@ -39602,7 +40185,7 @@ Currently worked on by: ${activeOnNext.map((a) => a.name).join(", ")}` : "") : `
       },
       async (args) => {
         try {
-          const nextSettings = removeWorkspace(opts.dataDir, expandUserPath(args.workspacePath));
+          const nextSettings = removeWorkspace(opts.dataDir, normalizeWorkspaceId(args.workspacePath));
           const snapshot = await loadBoardSnapshot({
             dataDir: opts.dataDir,
             workspacePath: nextSettings.workspaces.selectedWorkspace,
@@ -39653,7 +40236,7 @@ Currently worked on by: ${activeOnNext.map((a) => a.name).join(", ")}` : "") : `
       "bmad_ui_update_settings",
       {
         title: "Update Plugin Settings",
-        description: "Persist configurable hook, live-graph, and UI settings under PLUGIN_DATA.",
+        description: "Persist configurable hook, remote GitHub, live-graph, and UI settings under PLUGIN_DATA.",
         inputSchema: {
           hooks: external_exports.object({
             trackWorkspaceOnSessionStart: external_exports.boolean().optional(),
@@ -39666,6 +40249,11 @@ Currently worked on by: ${activeOnNext.map((a) => a.name).join(", ")}` : "") : `
             pollIntervalMs: external_exports.number().min(0).max(6e4).optional(),
             staleAgentTimeoutSec: external_exports.number().min(15).max(3600).optional(),
             autoSyncModelContext: external_exports.boolean().optional()
+          }).optional(),
+          remote: external_exports.object({
+            enableGitHubProjects: external_exports.boolean().optional(),
+            autoDiscoverGitHub: external_exports.boolean().optional(),
+            cacheTtlSec: external_exports.number().min(10).max(600).optional()
           }).optional(),
           ui: external_exports.object({
             defaultAskMode: external_exports.enum(["current", "new", "copy"]).optional(),
@@ -39691,7 +40279,7 @@ Currently worked on by: ${activeOnNext.map((a) => a.name).join(", ")}` : "") : `
       "bmad_ui_read_file_preview",
       {
         title: "Read-Only Ticket File Preview",
-        description: "Read a BMAD markdown or TOML file inside the selected workspace for in-app preview.",
+        description: "Read a BMAD markdown or TOML file inside the selected local or remote GitHub workspace for in-app preview.",
         inputSchema: {
           workspacePath: external_exports.string().optional(),
           filePath: external_exports.string()
@@ -39703,7 +40291,7 @@ Currently worked on by: ${activeOnNext.map((a) => a.name).join(", ")}` : "") : `
         try {
           const settings = loadSettings(opts.dataDir);
           const ws = args.workspacePath ?? settings.workspaces.selectedWorkspace ?? opts.defaultWorkspace;
-          const preview = await readSafeFilePreview(ws, args.filePath);
+          const preview = await readSafeFilePreview(ws, args.filePath, { settings });
           return uiOk(preview);
         } catch (err) {
           return uiFail(err instanceof Error ? err.message : String(err));

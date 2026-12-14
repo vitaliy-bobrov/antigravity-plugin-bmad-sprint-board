@@ -33,7 +33,14 @@ import {
   discoverAntigravityWorkspaces,
   scanDirectoryForBmad,
 } from '../src/server/discovery.js'
-import { createNodeIo, scanProject, serializeProject } from '../src/core/index.js'
+import {
+  createGitHubIo,
+  createNodeIo,
+  parseGitHubWorkspace,
+  scanProject,
+  serializeProject,
+} from '../src/core/index.js'
+import { readSafeFilePreview } from '../src/server/workspace.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const ROOT = path.resolve(__dirname, '..')
@@ -577,9 +584,111 @@ test('bundled dist/server.mjs auto-discovers projects on empty open, keeps UI to
     })
     assert.equal(badRes.isError, true)
     assert.match(badRes.content[0].text, /Directory not found/)
+
+    // 5. Disabling remote.enableGitHubProjects blocks remote GitHub selection with a clear error
+    const updRes = await desktopClient.callTool({
+      name: 'bmad_ui_update_settings',
+      arguments: { remote: { enableGitHubProjects: false } },
+    })
+    assert.equal(updRes.structuredContent.settings.remote.enableGitHubProjects, false)
+
+    const disabledGhRes = await desktopClient.callTool({
+      name: 'bmad_ui_select_workspace',
+      arguments: { workspacePath: 'acme/remote-bmad' },
+    })
+    assert.equal(disabledGhRes.isError, true)
+    assert.match(disabledGhRes.content[0].text, /Remote GitHub projects are disabled/)
   } finally {
     await desktopClient.close()
   }
 })
+
+test('parseGitHubWorkspace parses remote formats and rejects local paths', () => {
+  assert.equal(parseGitHubWorkspace('acme/bmad-app')?.id, 'github:acme/bmad-app')
+  assert.equal(parseGitHubWorkspace('acme/bmad-app@dev')?.id, 'github:acme/bmad-app@dev')
+  assert.equal(parseGitHubWorkspace('github:acme/bmad-app@main')?.id, 'github:acme/bmad-app@main')
+  assert.equal(parseGitHubWorkspace('https://github.com/acme/bmad-app/tree/feat/ui')?.id, 'github:acme/bmad-app@feat/ui')
+  assert.equal(parseGitHubWorkspace('git@github.com:acme/bmad-app.git')?.id, 'github:acme/bmad-app')
+
+  assert.equal(parseGitHubWorkspace('/Users/vitaliy/projects/app'), null)
+  assert.equal(parseGitHubWorkspace('~/projects/app'), null)
+  assert.equal(parseGitHubWorkspace('./relative/app'), null)
+  assert.equal(parseGitHubWorkspace('file:///Users/vitaliy/app'), null)
+})
+
+test('remote GitHub IO adapter scans BMAD v7 via REST fallback (no gh), discovers GitHub projects, and previews remote files', async () => {
+  const remoteFiles = {
+    '_bmad/config.toml': '[core]\noutput_folder = "{project-root}/_bmad-output"\n',
+    '_bmad-output/initiative-cloud-sync/initiative-cloud-sync.md': '---\ntype: initiative\ntitle: Cloud Sync\nstatus: in-progress\n---\n\n## Requirements\n\n- R1 (Product): Remote board sync.\n',
+    '_bmad-output/initiative-cloud-sync/tickets/tickets.toml': '[[epic]]\nid = 1\nslug = "epic-remote"\ntitle = "Remote Adapter"\ncovers = ["R1"]\n',
+    '_bmad-output/initiative-cloud-sync/tickets/epic-remote/epic-remote.md': '---\ntype: epic\ntitle: Remote Adapter\nparent: initiative-cloud-sync\nstatus: in-progress\n---\n',
+    '_bmad-output/initiative-cloud-sync/tickets/epic-remote/tickets/tickets.toml': '[[entry]]\nid = 1\ntype = "story"\ntitle = "Read GitHub tree"\ncovers = ["R1"]\n',
+    '_bmad-output/initiative-cloud-sync/tickets/epic-remote/tickets/story-read-github-tree.md': '---\ntype: story\nid: 1\ntitle: Read GitHub tree\nstatus: in-progress\n---\n',
+  }
+
+  const treeEntries = Object.keys(remoteFiles).map((p, idx) => ({
+    path: p,
+    type: 'blob',
+    sha: `sha-${idx}`,
+    size: remoteFiles[p].length,
+  }))
+
+  // Mock fetch simulating public REST + raw.githubusercontent.com without gh CLI
+  const mockFetch = async (url) => {
+    const u = String(url)
+    if (u.endsWith('/repos/acme/cloud-bmad')) {
+      return { ok: true, status: 200, json: async () => ({ default_branch: 'main' }) }
+    }
+    if (u.includes('/git/trees/main?recursive=1')) {
+      return { ok: true, status: 200, json: async () => ({ tree: treeEntries }) }
+    }
+    if (u.startsWith('https://raw.githubusercontent.com/acme/cloud-bmad/main/')) {
+      const rel = decodeURIComponent(u.slice('https://raw.githubusercontent.com/acme/cloud-bmad/main/'.length))
+      if (rel in remoteFiles) {
+        return { ok: true, status: 200, text: async () => remoteFiles[rel] }
+      }
+    }
+    return { ok: false, status: 404, json: async () => ({ message: 'Not Found' }), text: async () => 'Not Found' }
+  }
+
+  // 1. Scan remote GitHub repo via createGitHubIo
+  const io = await createGitHubIo('acme/cloud-bmad', {
+    transport: 'public-rest',
+    fetchImpl: mockFetch,
+    forceRefresh: true,
+  })
+  const scan = await scanProject(io)
+  const proj = serializeProject(scan, io.rootDir)
+  assert.equal(proj.version, 'v7')
+  assert.equal(proj.workspaceKind, 'github')
+  assert.equal(proj.workspacePath, 'github:acme/cloud-bmad')
+  assert.equal(proj.initiatives[0].slug, 'cloud-sync')
+  assert.equal(proj.initiatives[0].counts.tickets, 1)
+
+  // 2. Remote read-only file preview works cleanly
+  const preview = await readSafeFilePreview('github:acme/cloud-bmad', '_bmad/config.toml', {
+    githubOptions: { transport: 'public-rest', fetchImpl: mockFetch },
+  })
+  assert.match(preview.content, /output_folder/)
+  assert.equal(preview.fileUri, null)
+  assert.match(preview.webUrl, /https:\/\/github\.com\/acme\/cloud-bmad\/blob\/main\/_bmad\/config\.toml/)
+
+  // 3. Auto-discovery finds `{ type: "github/repo", resource: "acme/cloud-bmad" }` in Antigravity project configs
+  const fakeGemini = createTempDir('bmad-gh-discover-')
+  writeFile(fakeGemini, 'config/projects/remote-cloud.json', JSON.stringify({
+    name: 'Cloud BMAD',
+    resources: [{ type: 'github/repo', resource: 'acme/cloud-bmad' }],
+  }))
+  const found = await discoverAntigravityWorkspaces({
+    geminiDir: fakeGemini,
+    includeGitHub: true,
+    githubProbeOptions: { transport: 'public-rest', fetchImpl: mockFetch },
+  })
+  assert.equal(found.length, 1)
+  assert.equal(found[0].kind, 'github')
+  assert.equal(found[0].path, 'github:acme/cloud-bmad')
+  assert.equal(found[0].bmadVersion, 'v7')
+})
+
 
 

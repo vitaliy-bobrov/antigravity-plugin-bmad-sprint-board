@@ -1130,6 +1130,74 @@ function createNodeIo(rootDir) {
   };
 }
 
+// src/core/github-io.js
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+var execFileAsync = promisify(execFile);
+var OWNER_REPO_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\/[A-Za-z0-9._-]{1,100}$/;
+function parseGitHubWorkspace(raw) {
+  if (typeof raw !== "string") return null;
+  let s = raw.trim();
+  if (s.startsWith('"') && s.endsWith('"') || s.startsWith("'") && s.endsWith("'")) {
+    s = s.slice(1, -1).trim();
+  }
+  if (!s) return null;
+  if (s.startsWith("/") || s.startsWith("~") || s.startsWith(".") || s.startsWith("file://") || /^[A-Za-z]:[\\/]/.test(s)) {
+    return null;
+  }
+  let owner = null;
+  let repo = null;
+  let ref = null;
+  if (s.startsWith("github:")) {
+    const rest = s.slice("github:".length).trim();
+    const atIdx = rest.indexOf("@");
+    const slug = (atIdx >= 0 ? rest.slice(0, atIdx) : rest).replace(/\.git$/i, "").replace(/\/+$/, "");
+    ref = atIdx >= 0 ? rest.slice(atIdx + 1).trim() || null : null;
+    if (OWNER_REPO_RE.test(slug)) {
+      ;
+      [owner, repo] = slug.split("/");
+    }
+  } else if (/^https?:\/\/github\.com\//i.test(s)) {
+    try {
+      const u = new URL(s);
+      const segs = u.pathname.split("/").filter(Boolean);
+      if (segs.length >= 2) {
+        owner = segs[0];
+        repo = segs[1].replace(/\.git$/i, "");
+        if (segs[2] === "tree" && segs[3]) {
+          ref = segs.slice(3).join("/");
+        }
+      }
+    } catch {
+      return null;
+    }
+  } else if (/^git@github\.com:/i.test(s)) {
+    const slug = s.slice("git@github.com:".length).replace(/\.git$/i, "").replace(/\/+$/, "");
+    if (OWNER_REPO_RE.test(slug)) {
+      ;
+      [owner, repo] = slug.split("/");
+    }
+  } else {
+    const atIdx = s.indexOf("@");
+    const slug = (atIdx >= 0 ? s.slice(0, atIdx) : s).replace(/\.git$/i, "");
+    ref = atIdx >= 0 ? s.slice(atIdx + 1).trim() || null : null;
+    if (OWNER_REPO_RE.test(slug)) {
+      ;
+      [owner, repo] = slug.split("/");
+    }
+  }
+  if (!owner || !repo || !OWNER_REPO_RE.test(`${owner}/${repo}`)) return null;
+  const id = `github:${owner}/${repo}${ref ? `@${ref}` : ""}`;
+  return {
+    owner,
+    repo,
+    ref,
+    id,
+    displayName: `${owner}/${repo}${ref ? `@${ref}` : ""}`,
+    webUrl: `https://github.com/${owner}/${repo}${ref ? `/tree/${encodeURIComponent(ref)}` : ""}`
+  };
+}
+
 // src/core/serialize.js
 import path2 from "node:path";
 var SEVERITY_RANK = Object.fromEntries(SEVERITY.map((s, i) => [s, i]));
@@ -1140,6 +1208,16 @@ function toFileUrl(absPath) {
 }
 function resolveFile(rootDir, relPath) {
   if (!rootDir || !relPath) return { path: relPath ?? null, absPath: null, fileUri: null };
+  const gh = parseGitHubWorkspace(rootDir);
+  if (gh) {
+    const cleanRel = String(relPath).replace(/^\/+/, "");
+    return {
+      path: cleanRel,
+      absPath: cleanRel,
+      fileUri: null,
+      webUrl: `https://github.com/${gh.owner}/${gh.repo}/blob/${encodeURIComponent(gh.ref || "HEAD")}/${cleanRel}`
+    };
+  }
   const absPath = path2.resolve(rootDir, relPath);
   return { path: relPath, absPath, fileUri: toFileUrl(absPath) };
 }
@@ -1378,10 +1456,16 @@ function serializeProject(scanResult, rootDir = null, selectedSlug = null) {
     requirements: init.health.requirements,
     nextLabel: init.next?.label ?? null
   }));
+  const gh = rootDir ? parseGitHubWorkspace(rootDir) : null;
+  const workspacePath = gh ? gh.id : rootDir ? path2.resolve(rootDir) : null;
+  const workspaceName = gh ? gh.displayName : rootDir ? path2.basename(path2.resolve(rootDir)) : null;
   return {
     scannedAt: (/* @__PURE__ */ new Date()).toISOString(),
-    workspacePath: rootDir ? path2.resolve(rootDir) : null,
-    workspaceName: rootDir ? path2.basename(path2.resolve(rootDir)) : null,
+    workspacePath,
+    workspaceName,
+    workspaceKind: gh ? "github" : "local",
+    remoteRef: gh ? gh.ref ?? null : null,
+    remoteWebUrl: gh ? gh.webUrl : null,
     version: scanResult.version,
     config: {
       outputFolder: scanResult.config?.outputFolder ?? null,
@@ -1418,6 +1502,11 @@ var DEFAULT_SETTINGS = Object.freeze({
     // 1000 | 2000 | 5000 | 0
     staleAgentTimeoutSec: 120,
     autoSyncModelContext: true
+  },
+  remote: {
+    enableGitHubProjects: true,
+    autoDiscoverGitHub: true,
+    cacheTtlSec: 30
   },
   ui: {
     defaultAskMode: "current",
@@ -1458,6 +1547,17 @@ function expandUserPath(rawPath) {
   }
   return path3.resolve(s);
 }
+function normalizeWorkspaceId(rawPath) {
+  if (typeof rawPath !== "string") return "";
+  const gh = parseGitHubWorkspace(rawPath);
+  if (gh) return gh.id;
+  return expandUserPath(rawPath);
+}
+function workspaceDisplayName(workspaceId) {
+  const gh = parseGitHubWorkspace(workspaceId);
+  if (gh) return gh.displayName;
+  return path3.basename(path3.resolve(workspaceId));
+}
 function isUnexpandedPlaceholder(value) {
   return !value || value.includes("${");
 }
@@ -1495,25 +1595,33 @@ function normalizeSettings(raw) {
   const input = raw && typeof raw === "object" ? raw : {};
   const hooksIn = input.hooks && typeof input.hooks === "object" ? input.hooks : {};
   const liveIn = input.live && typeof input.live === "object" ? input.live : {};
+  const remoteIn = input.remote && typeof input.remote === "object" ? input.remote : {};
   const uiIn = input.ui && typeof input.ui === "object" ? input.ui : {};
   const wsIn = input.workspaces && typeof input.workspaces === "object" ? input.workspaces : {};
   const pollRaw = Number(liveIn.pollIntervalMs);
   const pollIntervalMs = Number.isFinite(pollRaw) && pollRaw >= 0 && pollRaw <= 6e4 ? Math.round(pollRaw) : DEFAULT_SETTINGS.live.pollIntervalMs;
   const staleRaw = Number(liveIn.staleAgentTimeoutSec);
   const staleAgentTimeoutSec = Number.isFinite(staleRaw) && staleRaw >= 15 && staleRaw <= 3600 ? Math.round(staleRaw) : DEFAULT_SETTINGS.live.staleAgentTimeoutSec;
+  const cacheTtlRaw = Number(remoteIn.cacheTtlSec);
+  const cacheTtlSec = Number.isFinite(cacheTtlRaw) && cacheTtlRaw >= 10 && cacheTtlRaw <= 600 ? Math.round(cacheTtlRaw) : DEFAULT_SETTINGS.remote.cacheTtlSec;
   const checks = Array.isArray(hooksIn.stopGuardrailChecks) ? hooksIn.stopGuardrailChecks.filter((c) => typeof c === "string" && VALID_CHECKS.has(c)) : [...DEFAULT_SETTINGS.hooks.stopGuardrailChecks];
-  const pinned = Array.isArray(wsIn.pinned) ? [...new Set(wsIn.pinned.filter((p) => typeof p === "string" && p.trim()).map((p) => path3.resolve(p.trim())))] : [];
-  const discovered = Array.isArray(wsIn.discovered) ? wsIn.discovered.filter((d) => d && typeof d.path === "string" && d.path.trim()).map((d) => ({
-    path: path3.resolve(d.path.trim()),
-    name: typeof d.name === "string" && d.name.trim() ? d.name.trim() : path3.basename(path3.resolve(d.path.trim())),
-    lastSeenAt: typeof d.lastSeenAt === "string" ? d.lastSeenAt : (/* @__PURE__ */ new Date()).toISOString(),
-    bmadVersion: typeof d.bmadVersion === "string" ? d.bmadVersion : null
-  })).slice(0, 30) : [];
+  const pinned = Array.isArray(wsIn.pinned) ? [...new Set(wsIn.pinned.filter((p) => typeof p === "string" && p.trim()).map((p) => normalizeWorkspaceId(p)).filter(Boolean))] : [];
+  const discovered = Array.isArray(wsIn.discovered) ? wsIn.discovered.filter((d) => d && typeof d.path === "string" && d.path.trim()).map((d) => {
+    const normId = normalizeWorkspaceId(d.path);
+    return {
+      path: normId,
+      name: typeof d.name === "string" && d.name.trim() ? d.name.trim() : workspaceDisplayName(normId),
+      kind: parseGitHubWorkspace(normId) ? "github" : "local",
+      lastSeenAt: typeof d.lastSeenAt === "string" ? d.lastSeenAt : (/* @__PURE__ */ new Date()).toISOString(),
+      bmadVersion: typeof d.bmadVersion === "string" ? d.bmadVersion : null
+    };
+  }).filter((d) => Boolean(d.path)).slice(0, 30) : [];
   const selectedInitMap = {};
   if (wsIn.selectedInitiativeByWorkspace && typeof wsIn.selectedInitiativeByWorkspace === "object") {
     for (const [k, v] of Object.entries(wsIn.selectedInitiativeByWorkspace)) {
       if (typeof k === "string" && typeof v === "string" && v.trim()) {
-        selectedInitMap[path3.resolve(k)] = v.trim();
+        const normKey = normalizeWorkspaceId(k);
+        if (normKey) selectedInitMap[normKey] = v.trim();
       }
     }
   }
@@ -1530,6 +1638,11 @@ function normalizeSettings(raw) {
       staleAgentTimeoutSec,
       autoSyncModelContext: typeof liveIn.autoSyncModelContext === "boolean" ? liveIn.autoSyncModelContext : DEFAULT_SETTINGS.live.autoSyncModelContext
     },
+    remote: {
+      enableGitHubProjects: typeof remoteIn.enableGitHubProjects === "boolean" ? remoteIn.enableGitHubProjects : DEFAULT_SETTINGS.remote.enableGitHubProjects,
+      autoDiscoverGitHub: typeof remoteIn.autoDiscoverGitHub === "boolean" ? remoteIn.autoDiscoverGitHub : DEFAULT_SETTINGS.remote.autoDiscoverGitHub,
+      cacheTtlSec
+    },
     ui: {
       defaultAskMode: VALID_ASK_MODES.has(uiIn.defaultAskMode) ? uiIn.defaultAskMode : DEFAULT_SETTINGS.ui.defaultAskMode,
       showIgnoredNotes: typeof uiIn.showIgnoredNotes === "boolean" ? uiIn.showIgnoredNotes : DEFAULT_SETTINGS.ui.showIgnoredNotes,
@@ -1538,7 +1651,7 @@ function normalizeSettings(raw) {
     workspaces: {
       pinned,
       discovered,
-      selectedWorkspace: typeof wsIn.selectedWorkspace === "string" && wsIn.selectedWorkspace.trim() ? path3.resolve(wsIn.selectedWorkspace.trim()) : null,
+      selectedWorkspace: typeof wsIn.selectedWorkspace === "string" && wsIn.selectedWorkspace.trim() ? normalizeWorkspaceId(wsIn.selectedWorkspace) : null,
       selectedInitiativeByWorkspace: selectedInitMap
     }
   };
@@ -1556,14 +1669,16 @@ function saveSettings(dataDir, settings) {
 }
 function recordWorkspace(dataDir, workspacePath, { bmadVersion = null, selectIfEmpty = false, pin = false } = {}) {
   if (!workspacePath || typeof workspacePath !== "string") return loadSettings(dataDir);
-  const resolved = path3.resolve(workspacePath);
+  const resolved = normalizeWorkspaceId(workspacePath);
+  if (!resolved) return loadSettings(dataDir);
   const current = loadSettings(dataDir);
   const now = (/* @__PURE__ */ new Date()).toISOString();
   const existing = current.workspaces.discovered.find((w) => w.path === resolved);
   const rest = current.workspaces.discovered.filter((w) => w.path !== resolved);
   const updatedEntry = {
     path: resolved,
-    name: path3.basename(resolved),
+    name: workspaceDisplayName(resolved),
+    kind: parseGitHubWorkspace(resolved) ? "github" : "local",
     lastSeenAt: now,
     bmadVersion: bmadVersion ?? existing?.bmadVersion ?? null
   };

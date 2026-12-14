@@ -18,6 +18,8 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { mapLimit } from '../core/scan.js'
+import { parseGitHubWorkspace, probeRemoteBmadQuick } from '../core/github-io.js'
 
 const SKIP_DIRS = new Set([
   'node_modules',
@@ -93,33 +95,53 @@ export function detectBmadQuick(dirPath) {
   return 'none'
 }
 
+function maybeCollectGitHubCandidate(raw, githubOut, keyHint = '') {
+  if (typeof raw !== 'string') return
+  const s = raw.trim()
+  if (!s) return
+  // Accept explicit github URLs, github: prefix, git@github.com, or owner/repo under repo/github/resource keys
+  const explicit = /^https?:\/\/github\.com\//i.test(s) || /^github:/i.test(s) || /^git@github\.com:/i.test(s)
+  const keySuggestsRepo = /repo|github|resource/i.test(keyHint)
+  if (!explicit && !keySuggestsRepo) return
+  const parsed = parseGitHubWorkspace(s)
+  if (parsed) {
+    githubOut.set(parsed.id, parsed)
+  }
+}
+
 /**
- * Recursively extract candidate directory paths from an arbitrary JSON object
- * (such as `~/.gemini/config/projects/*.json` or `storage.json`).
+ * Recursively extract candidate local directory paths and remote GitHub repo
+ * references from an arbitrary JSON object (such as `~/.gemini/config/projects/*.json`).
  */
-function extractPathsFromJson(value, out, depth = 0) {
+function extractCandidatesFromJson(value, localOut, githubOut, depth = 0, keyHint = '') {
   if (depth > 8 || value == null) return
   if (typeof value === 'string') {
     const candidate = tryFileUriToPath(value)
     if (candidate && isExistingDir(candidate)) {
-      out.add(candidate)
+      localOut.add(candidate)
+    } else if (githubOut) {
+      maybeCollectGitHubCandidate(value, githubOut, keyHint)
     }
     return
   }
   if (Array.isArray(value)) {
-    for (const item of value) extractPathsFromJson(item, out, depth + 1)
+    for (const item of value) extractCandidatesFromJson(item, localOut, githubOut, depth + 1, keyHint)
     return
   }
   if (typeof value === 'object') {
+    // Handle Antigravity project resource shape `{ type: "github/repo", resource: "owner/repo" }`
+    if (githubOut && value.type === 'github/repo' && typeof value.resource === 'string') {
+      maybeCollectGitHubCandidate(value.resource, githubOut, 'github_repo')
+    }
     for (const [k, v] of Object.entries(value)) {
       const fromKey = tryFileUriToPath(k)
-      if (fromKey && isExistingDir(fromKey)) out.add(fromKey)
-      extractPathsFromJson(v, out, depth + 1)
+      if (fromKey && isExistingDir(fromKey)) localOut.add(fromKey)
+      extractCandidatesFromJson(v, localOut, githubOut, depth + 1, k)
     }
   }
 }
 
-function discoverFromProjectConfigs(geminiDir, out) {
+function discoverFromProjectConfigs(geminiDir, localOut, githubOut) {
   const projectsDir = path.join(geminiDir, 'config', 'projects')
   if (!isExistingDir(projectsDir)) return
   try {
@@ -128,7 +150,7 @@ function discoverFromProjectConfigs(geminiDir, out) {
       if (!entry.isFile() || !entry.name.endsWith('.json')) continue
       try {
         const parsed = JSON.parse(fs.readFileSync(path.join(projectsDir, entry.name), 'utf8'))
-        extractPathsFromJson(parsed, out)
+        extractCandidatesFromJson(parsed, localOut, githubOut)
       } catch {
         // Skip malformed project JSON
       }
@@ -138,12 +160,12 @@ function discoverFromProjectConfigs(geminiDir, out) {
   }
 }
 
-function discoverFromCliMetadataCache(geminiDir, out) {
+function discoverFromCliMetadataCache(geminiDir, localOut, githubOut) {
   const cacheFile = path.join(geminiDir, 'antigravity-cli', 'cache', 'conversation_metadata.json')
   try {
     if (!fs.existsSync(cacheFile)) return
     const parsed = JSON.parse(fs.readFileSync(cacheFile, 'utf8'))
-    extractPathsFromJson(parsed, out)
+    extractCandidatesFromJson(parsed, localOut, githubOut)
   } catch {
     // Ignore missing or unreadable cache
   }
@@ -162,7 +184,7 @@ function defaultAppSupportDirs() {
   return dirs
 }
 
-async function discoverFromAppGlobalStorage(appDirs, out) {
+async function discoverFromAppGlobalStorage(appDirs, localOut) {
   for (const appDir of appDirs) {
     const globalStorage = path.join(appDir, 'User', 'globalStorage')
     if (!isExistingDir(globalStorage)) continue
@@ -172,7 +194,7 @@ async function discoverFromAppGlobalStorage(appDirs, out) {
     try {
       if (fs.existsSync(storageJson)) {
         const parsed = JSON.parse(fs.readFileSync(storageJson, 'utf8'))
-        extractPathsFromJson(parsed, out)
+        extractCandidatesFromJson(parsed, localOut, null)
       }
     } catch {
       // Skip malformed or locked storage.json
@@ -191,7 +213,7 @@ async function discoverFromAppGlobalStorage(appDirs, out) {
               "SELECT value FROM ItemTable WHERE key = 'history.recentlyOpenedPathsList' LIMIT 1",
             ).get()
             if (typeof row?.value === 'string' && row.value.trim()) {
-              extractPathsFromJson(JSON.parse(row.value), out)
+              extractCandidatesFromJson(JSON.parse(row.value), localOut, null)
             }
           } finally {
             db.close()
@@ -204,7 +226,7 @@ async function discoverFromAppGlobalStorage(appDirs, out) {
   }
 }
 
-async function discoverFromConversationDb(dbPath, out) {
+async function discoverFromConversationDb(dbPath, localOut, githubOut) {
   if (!fs.existsSync(dbPath)) return
   try {
     const sqlite = await import('node:sqlite')
@@ -220,10 +242,11 @@ async function discoverFromConversationDb(dbPath, out) {
         if (typeof raw !== 'string' || !raw.trim()) continue
         try {
           const parsed = JSON.parse(raw)
-          extractPathsFromJson(parsed, out)
+          extractCandidatesFromJson(parsed, localOut, githubOut)
         } catch {
           const single = tryFileUriToPath(raw)
-          if (single && isExistingDir(single)) out.add(single)
+          if (single && isExistingDir(single)) localOut.add(single)
+          else if (githubOut) maybeCollectGitHubCandidate(raw, githubOut, 'workspace_uris')
         }
       }
     } finally {
@@ -235,11 +258,11 @@ async function discoverFromConversationDb(dbPath, out) {
 }
 
 /**
- * Discover local workspaces known to Antigravity Desktop, IDE & CLI, returning
- * BMAD v7+ projects first (and any v6 projects flagged clearly).
+ * Discover local and (optionally) remote GitHub workspaces known to Antigravity
+ * Desktop, IDE & CLI, returning BMAD v7+ projects first.
  *
- * @param {{ geminiDir?: string, appSupportDirs?: string[] }} [options]
- * @returns {Promise<Array<{ path: string, name: string, bmadVersion: 'v7' | 'v6' | 'none', source: string }>>}
+ * @param {{ geminiDir?: string, appSupportDirs?: string[], includeGitHub?: boolean, githubProbeOptions?: object }} [options]
+ * @returns {Promise<Array<{ path: string, name: string, kind: 'local' | 'github', bmadVersion: 'v7' | 'v6' | 'none', source: string }>>}
  */
 export async function discoverAntigravityWorkspaces(options = {}) {
   const geminiDir = options.geminiDir
@@ -251,29 +274,62 @@ export async function discoverAntigravityWorkspaces(options = {}) {
     ? options.appSupportDirs
     : (options.geminiDir ? [] : defaultAppSupportDirs())
 
-  const candidates = new Set()
-  discoverFromProjectConfigs(geminiDir, candidates)
-  discoverFromCliMetadataCache(geminiDir, candidates)
-  await discoverFromConversationDb(path.join(geminiDir, 'antigravity', 'conversation_summaries.db'), candidates)
-  await discoverFromConversationDb(path.join(geminiDir, 'antigravity-cli', 'conversation_summaries.db'), candidates)
-  await discoverFromAppGlobalStorage(appDirs, candidates)
+  const includeGitHub = options.includeGitHub !== false
+  const localCandidates = new Set()
+  const githubCandidates = new Map()
+
+  discoverFromProjectConfigs(geminiDir, localCandidates, includeGitHub ? githubCandidates : null)
+  discoverFromCliMetadataCache(geminiDir, localCandidates, includeGitHub ? githubCandidates : null)
+  await discoverFromConversationDb(
+    path.join(geminiDir, 'antigravity', 'conversation_summaries.db'),
+    localCandidates,
+    includeGitHub ? githubCandidates : null,
+  )
+  await discoverFromConversationDb(
+    path.join(geminiDir, 'antigravity-cli', 'conversation_summaries.db'),
+    localCandidates,
+    includeGitHub ? githubCandidates : null,
+  )
+  await discoverFromAppGlobalStorage(appDirs, localCandidates)
 
   const found = []
-  for (const dirPath of candidates) {
+  for (const dirPath of localCandidates) {
     const bmadVersion = detectBmadQuick(dirPath)
     if (bmadVersion !== 'none') {
       found.push({
         path: dirPath,
         name: path.basename(dirPath),
+        kind: 'local',
         bmadVersion,
         source: 'antigravity',
       })
     }
   }
 
-  // Prefer v7 projects over v6
+  // Probe discovered remote GitHub repos (bounded concurrency, max 12 repos)
+  if (includeGitHub && githubCandidates.size > 0) {
+    const remoteTargets = [...githubCandidates.values()].slice(0, 12)
+    const probed = await mapLimit(remoteTargets, 4, async (target) => {
+      const bmadVersion = await probeRemoteBmadQuick(target, options.githubProbeOptions)
+      return { target, bmadVersion }
+    })
+    for (const { target, bmadVersion } of probed) {
+      if (bmadVersion !== 'none') {
+        found.push({
+          path: target.id,
+          name: target.displayName,
+          kind: 'github',
+          bmadVersion,
+          source: 'antigravity-github',
+        })
+      }
+    }
+  }
+
+  // Prefer v7 projects over v6, then local before remote
   found.sort((a, b) => {
     if (a.bmadVersion !== b.bmadVersion) return a.bmadVersion === 'v7' ? -1 : 1
+    if (a.kind !== b.kind) return a.kind === 'local' ? -1 : 1
     return a.name.localeCompare(b.name)
   })
   return found

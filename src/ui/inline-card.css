@@ -214,14 +214,14 @@ html, body {
 .btn:focus-visible { outline: 2px solid var(--ag-ring); outline-offset: 1px; }
 
 .btn-primary {
-  background: var(--ag-inverse-bg);
-  color: var(--ag-inverse-fg);
-  border-color: transparent;
-  font-weight: var(--font-weight-semibold, 600);
+  background: color-mix(in srgb, var(--ag-info) 15%, transparent);
+  color: var(--ag-info);
+  border-color: color-mix(in srgb, var(--ag-info) 28%, transparent);
+  font-weight: var(--font-weight-medium, 500);
 }
 
 .btn-primary:hover {
-  background: color-mix(in srgb, var(--ag-inverse-bg) 88%, var(--ag-surface));
+  background: color-mix(in srgb, var(--ag-info) 24%, transparent);
 }
 
 .gap-list { display: flex; flex-direction: column; gap: 5px; }

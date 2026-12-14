@@ -40,6 +40,7 @@ Built on the same zero-dependency, strictly read-only BMAD v7 core as [`dsh-plug
   - **Copy** — copies the prompt to clipboard.
 - **Silent model context sync** (`app.updateModelContext`) — clicking a ticket or switching initiatives silently keeps the agent aware of what you're inspecting.
 - **One-click file opening** — opens ticket/plan/epic files directly in Antigravity's side panel (`com.google.antigravity/toggle-aux-pane`), with automatic fallback to a read-only in-app file preview drawer in full-page global mode.
+- **Remote GitHub-backed Antigravity projects** (enabled by default, configurable in **Settings**) — auto-discovers GitHub repositories from Antigravity project configs (`~/.gemini/config/projects/*.json`) or opens any `owner/repo`, `owner/repo@branch`, or `https://github.com/owner/repo` directly without a local clone. Uses `gh` CLI when signed in (supporting private + public repos) and automatically falls back to `GITHUB_TOKEN` or public GitHub REST/raw APIs when `gh` is unavailable.
 
 ---
 

@@ -19,4 +19,12 @@ export { coverageOf, coverageState, parseRequirements } from './requirements.js'
 export { parseDeferred } from './deferred.js'
 export { deliveredBy, parseComponentPatterns, parseUxRun } from './ux.js'
 export { createNodeIo } from './node-io.js'
+export {
+  clearGitHubCache,
+  createGitHubIo,
+  detectGitHubAuthStatus,
+  isGitHubWorkspaceId,
+  parseGitHubWorkspace,
+  probeRemoteBmadQuick,
+} from './github-io.js'
 export { buildNextStepAction, formatTextReport, serializeInitiative, serializeProject } from './serialize.js'

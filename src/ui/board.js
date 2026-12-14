@@ -47,6 +47,7 @@ const ICONS = {
   folder: '<path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/>',
   compass: '<circle cx="12" cy="12" r="10"/><polygon points="16.24 7.76 14.12 14.12 7.76 16.24 9.88 9.88 16.24 7.76"/>',
   file: '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/>',
+  cloud: '<path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/>',
 }
 
 function icon(name, extraClass = '') {
@@ -120,6 +121,7 @@ const state = {
   wsActionError: null,
   wsActionInfo: null,
   lastRenderSig: null,
+  hostContext: null,
   loading: true,
   error: null,
 }
@@ -264,7 +266,7 @@ async function callAppTool(name, args = {}) {
   return payload
 }
 
-async function pollNow({ quiet = false } = {}) {
+async function pollNow({ quiet = false, forceRefresh = false } = {}) {
   if (state.pollInFlight) return
   state.pollInFlight = true
   try {
@@ -274,6 +276,7 @@ async function pollNow({ quiet = false } = {}) {
       workspacePath: ws,
       initiative: init,
       includePortfolio: state.tab === 'initiatives' || state.tab === 'settings',
+      forceRefresh,
     })
     const merged = {
       ...state.snapshot,
@@ -570,7 +573,7 @@ function renderLiveGraphView(init, live) {
     ? `<div class="field-desc">No live Antigravity agent sessions detected yet for this workspace. Start a chat, subagent, or <code>/swarm</code> in this project and this graph will light up automatically via plugin hooks.</div>`
     : live.agents.map((ag) => {
         const isFocused = state.selectedAgentId === ag.id
-        return `<div class="agent-row" data-active="${ag.active}" data-status="${esc(ag.status)}" style="${isFocused ? 'border-color:var(--bmad-brand);box-shadow:0 0 0 1px color-mix(in srgb, var(--bmad-brand) 35%, transparent)' : ''}">
+        return `<div class="agent-row" data-active="${ag.active}" data-status="${esc(ag.status)}" data-focused="${isFocused}">
         <div class="ticket-top">
           <span class="tag" data-tone="${ag.status === 'error' ? 'error' : ag.active ? 'success' : 'neutral'}">${ag.active ? '● ' : ''}${esc(ag.status)}</span>
           <span class="tag" data-tone="${ag.kind === 'swarm' ? 'purple' : ag.kind === 'subagent' ? 'info' : 'neutral'}">${esc(ag.kind)}</span>
@@ -755,7 +758,7 @@ function renderEpicsView(init, live) {
 function renderInitiativesView(project, portfolio) {
   const initCards = project.summaries.length === 0
     ? '<div class="empty-box">No BMAD v7 initiatives found in the selected workspace.</div>'
-    : project.summaries.map((s) => `<div class="card" style="${s.selected ? 'border-color:var(--bmad-brand)' : ''}">
+    : project.summaries.map((s) => `<div class="card" style="${s.selected ? 'border-color:var(--ag-info-border)' : ''}">
         <div class="topbar-row">
           <div class="ticket-top">
             <strong>${esc(s.title)}</strong>
@@ -775,18 +778,19 @@ function renderInitiativesView(project, portfolio) {
       </div>`).join('')
 
   const portfolioHtml = portfolio.length === 0 ? '' : `
-    <div class="section-head" style="margin-top:8px"><span>BMAD Workspaces Portfolio (${portfolio.length})</span></div>
-    ${portfolio.map((p) => `<div class="card" style="${p.selected ? 'border-color:var(--bmad-brand)' : ''}">
+    <div class="section-head" style="margin-top:6px"><span>Workspaces portfolio (${portfolio.length})</span></div>
+    ${portfolio.map((p) => `<div class="card" style="${p.selected ? 'border-color:var(--ag-info-border)' : ''}">
       <div class="topbar-row">
         <div class="ticket-top">
           <strong>${esc(p.name)}</strong>
+          ${p.kind === 'github' ? `<span class="tag" data-tone="info">${icon('cloud', 'icon-sm')} GitHub</span>` : ''}
           <span class="tag" data-tone="${p.version === 'v7' ? 'success' : 'warn'}">${esc(p.version)}</span>
-          ${p.activeAgents > 0 ? `<span class="tag" data-tone="success">● ${p.activeAgents} active agent(s)</span>` : ''}
+          ${p.activeAgents > 0 ? `<span class="tag" data-tone="success">● ${p.activeAgents} active</span>` : ''}
           ${p.selected ? '<span class="tag" data-tone="info">Selected</span>' : ''}
         </div>
         <div class="split-actions">
           ${p.selected ? '' : `<button type="button" class="btn btn-sm btn-primary" data-select-workspace="${esc(p.path)}">Open</button>`}
-          <button type="button" class="btn btn-sm btn-ghost" data-remove-workspace="${esc(p.path)}" title="Remove from saved list">✕</button>
+          <button type="button" class="btn btn-icon btn-ghost" data-remove-workspace="${esc(p.path)}" title="Remove from saved list" aria-label="Remove workspace">${icon('x', 'icon-sm')}</button>
         </div>
       </div>
       <div class="field-desc"><code>${esc(p.path)}</code></div>
@@ -800,36 +804,71 @@ function renderInitiativesView(project, portfolio) {
   `
 
   return `
-    <div class="section-head"><span>Initiatives in ${esc(project.workspaceName ?? 'workspace')} (local view — never modifies BMAD active_initiative)</span></div>
+    <div class="section-head"><span>Initiatives in ${esc(project.workspaceName ?? 'workspace')}</span><span class="field-desc">Local view · never edits BMAD config</span></div>
     ${initCards}
     ${portfolioHtml}
   `
 }
 
-function renderSettingsView(settings) {
+function renderHostDiagnostics() {
+  const ctx = state.hostContext
+  const vars = ctx?.styles?.variables ?? {}
+  const entries = Object.entries(vars)
+  const theme = ctx?.theme ?? 'system'
+  const summary = entries.length > 0
+    ? `Host theme diagnostics (${theme} · ${entries.length} Antigravity tokens active)`
+    : `Host theme diagnostics (${theme} · fallback tokens active)`
+
+  return `<details class="diag-details">
+    <summary>${esc(summary)}</summary>
+    <div style="margin-top:8px;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+      <span class="field-desc">Inspect runtime CSS variables injected by Antigravity Desktop via <code>getHostContext()</code>.</span>
+      <button type="button" class="btn btn-sm" data-copy-host-tokens="1">Copy host tokens JSON</button>
+    </div>
+    ${entries.length > 0 ? `<div class="diag-grid">
+      ${entries.slice(0, 48).map(([k, v]) => {
+        const isColor = k.startsWith('--color-') && typeof v === 'string'
+        return `<div class="diag-item" title="${esc(k)}: ${esc(v)}">
+          ${isColor ? `<span class="diag-swatch" style="background:${esc(v)}"></span>` : ''}
+          <span>${esc(k)}: <strong>${esc(String(v).slice(0, 26))}</strong></span>
+        </div>`
+      }).join('')}
+    </div>` : '<div class="field-desc" style="margin-top:6px">No custom host variables reported by host yet.</div>'}
+  </details>`
+}
+
+function renderSettingsView(settings, remoteStatus) {
   const h = settings.hooks
   const l = settings.live
+  const r = settings.remote ?? { enableGitHubProjects: true, autoDiscoverGitHub: true, cacheTtlSec: 30 }
   const u = settings.ui
+
+  const authBadge = remoteStatus?.mode === 'gh-cli'
+    ? '<span class="tag" data-tone="success">gh CLI signed in (private + public)</span>'
+    : remoteStatus?.mode === 'env-token'
+      ? '<span class="tag" data-tone="success">GITHUB_TOKEN set (private + public)</span>'
+      : '<span class="tag" data-tone="warn">Public REST API only (gh not signed in)</span>'
+
   return `<div class="settings-grid">
     <div class="card">
-      <div class="section-head"><span>Lifecycle Hooks & Guardrails</span></div>
+      <div class="section-head"><span>Lifecycle hooks & guardrails</span></div>
       <div class="field-row">
         <div>
-          <strong>Auto-discover BMAD workspaces</strong>
+          <div class="field-title">Auto-discover BMAD workspaces</div>
           <div class="field-desc">Register workspaces automatically on <code>SessionStart</code>.</div>
         </div>
         <input type="checkbox" role="switch" class="ag-switch" aria-label="Auto-discover BMAD workspaces" data-setting="hooks.trackWorkspaceOnSessionStart" ${h.trackWorkspaceOnSessionStart ? 'checked' : ''} />
       </div>
       <div class="field-row">
         <div>
-          <strong>Live agent & parallel telemetry</strong>
+          <div class="field-title">Live agent & parallel telemetry</div>
           <div class="field-desc">Track active agents, subagents, and <code>/swarm</code> workers for the Live Graph.</div>
         </div>
         <input type="checkbox" role="switch" class="ag-switch" aria-label="Live agent and parallel telemetry" data-setting="hooks.liveAgentTelemetry" ${h.liveAgentTelemetry ? 'checked' : ''} />
       </div>
       <div class="field-row">
         <div>
-          <strong>SessionStart health banner</strong>
+          <div class="field-title">SessionStart health banner</div>
           <div class="field-desc">Renders inline to you only (<code>metadata.user_markdown</code>, 0 model tokens).</div>
         </div>
         <select class="select-input" data-setting="hooks.sessionStartBanner">
@@ -840,7 +879,7 @@ function renderSettingsView(settings) {
       </div>
       <div class="field-row">
         <div>
-          <strong>Stop hook guardrail</strong>
+          <div class="field-title">Stop hook guardrail</div>
           <div class="field-desc">Check BMAD store contradictions before agent stops (loop-safe).</div>
         </div>
         <select class="select-input" data-setting="hooks.stopGuardrail">
@@ -849,7 +888,7 @@ function renderSettingsView(settings) {
           <option value="enforce" ${h.stopGuardrail === 'enforce' ? 'selected' : ''}>Enforce (continue once)</option>
         </select>
       </div>
-      <div style="padding-top:6px">
+      <div style="padding-top:4px">
         <div class="field-desc" style="margin-bottom:5px">Checks monitored by Stop guardrail:</div>
         <div class="split-actions">
           ${GUARDRAIL_CHECKS.map((code) => {
@@ -861,10 +900,10 @@ function renderSettingsView(settings) {
     </div>
 
     <div class="card">
-      <div class="section-head"><span>Live Graph, Context & Actions</span></div>
+      <div class="section-head"><span>Live graph, context & actions</span></div>
       <div class="field-row">
         <div>
-          <strong>Live refresh interval</strong>
+          <div class="field-title">Live refresh interval</div>
           <div class="field-desc">Zero-token MCP App polling cadence.</div>
         </div>
         <select class="select-input" data-setting="live.pollIntervalMs" data-type="number">
@@ -876,21 +915,21 @@ function renderSettingsView(settings) {
       </div>
       <div class="field-row">
         <div>
-          <strong>Stale agent fade timeout</strong>
+          <div class="field-title">Stale agent fade timeout</div>
           <div class="field-desc">Fade active agent to idle after inactivity (seconds).</div>
         </div>
-        <input type="number" min="15" max="3600" class="text-input" style="width:82px" data-setting="live.staleAgentTimeoutSec" data-type="number" value="${l.staleAgentTimeoutSec}" />
+        <input type="number" min="15" max="3600" class="text-input" style="width:76px" data-setting="live.staleAgentTimeoutSec" data-type="number" value="${l.staleAgentTimeoutSec}" />
       </div>
       <div class="field-row">
         <div>
-          <strong>Auto-sync model context</strong>
+          <div class="field-title">Auto-sync model context</div>
           <div class="field-desc">Inform agent silently when you click a ticket or initiative.</div>
         </div>
         <input type="checkbox" role="switch" class="ag-switch" aria-label="Auto-sync model context" data-setting="live.autoSyncModelContext" ${l.autoSyncModelContext ? 'checked' : ''} />
       </div>
       <div class="field-row">
         <div>
-          <strong>Default "Ask agent" action</strong>
+          <div class="field-title">Default "Ask agent" action</div>
           <div class="field-desc">Primary button behavior (other modes stay one click away).</div>
         </div>
         <select class="select-input" data-setting="ui.defaultAskMode">
@@ -901,7 +940,7 @@ function renderSettingsView(settings) {
       </div>
       <div class="field-row">
         <div>
-          <strong>Show quiet footnote notes (L1 / E1)</strong>
+          <div class="field-title">Show quiet footnote notes (L1 / E1)</div>
           <div class="field-desc">Display ignored files & empty initiative counts beneath gaps.</div>
         </div>
         <input type="checkbox" role="switch" class="ag-switch" aria-label="Show quiet footnote notes" data-setting="ui.showIgnoredNotes" ${u.showIgnoredNotes ? 'checked' : ''} />
@@ -909,27 +948,62 @@ function renderSettingsView(settings) {
     </div>
 
     <div class="card" style="grid-column:1 / -1">
-      ${renderWorkspaceFinderBox({ heading: 'Add, Scan, or Auto-Discover BMAD Projects' })}
+      <div class="section-head">
+        <span>${icon('cloud', 'icon-sm')} Remote GitHub projects</span>
+        ${authBadge}
+      </div>
+      <div class="field-row">
+        <div>
+          <div class="field-title">Enable remote GitHub projects</div>
+          <div class="field-desc">Inspect GitHub-backed Antigravity cloud repos (<code>owner/repo</code> or <code>owner/repo@branch</code>) read-only without a local clone.</div>
+        </div>
+        <input type="checkbox" role="switch" class="ag-switch" aria-label="Enable remote GitHub projects" data-setting="remote.enableGitHubProjects" ${r.enableGitHubProjects ? 'checked' : ''} />
+      </div>
+      <div class="field-row">
+        <div>
+          <div class="field-title">Auto-discover GitHub repos from Antigravity</div>
+          <div class="field-desc">Check GitHub repos referenced in Antigravity project configs for BMAD v7+ stores.</div>
+        </div>
+        <input type="checkbox" role="switch" class="ag-switch" aria-label="Auto-discover GitHub repos" data-setting="remote.autoDiscoverGitHub" ${r.autoDiscoverGitHub ? 'checked' : ''} />
+      </div>
+      <div class="field-row">
+        <div>
+          <div class="field-title">Remote repo cache TTL</div>
+          <div class="field-desc">Avoid hitting GitHub rate limits during polling (manual refresh always fetches fresh).</div>
+        </div>
+        <select class="select-input" data-setting="remote.cacheTtlSec" data-type="number">
+          <option value="15" ${r.cacheTtlSec === 15 ? 'selected' : ''}>15 seconds</option>
+          <option value="30" ${r.cacheTtlSec === 30 ? 'selected' : ''}>30 seconds</option>
+          <option value="60" ${r.cacheTtlSec === 60 ? 'selected' : ''}>1 minute</option>
+          <option value="300" ${r.cacheTtlSec === 300 ? 'selected' : ''}>5 minutes</option>
+        </select>
+      </div>
+      ${remoteStatus && !remoteStatus.canAccessPrivate ? `<div class="field-desc">Tip: public GitHub repos work automatically without <code>gh</code>. For private Antigravity cloud repos, run <code>gh auth login</code> or set <code>GITHUB_TOKEN</code>.</div>` : ''}
+    </div>
+
+    <div class="card" style="grid-column:1 / -1">
+      ${renderWorkspaceFinderBox({ heading: 'Open, scan, or auto-discover BMAD projects' })}
+      ${renderHostDiagnostics()}
     </div>
   </div>`
 }
 
-function renderWorkspaceFinderBox({ heading = 'Open or Discover a BMAD v7+ Project', compact = false } = {}) {
+function renderWorkspaceFinderBox({ heading = 'Open or discover a BMAD v7+ project', compact = false } = {}) {
   const busy = state.wsActionBusy
   return `
     <div class="section-head"><span>${esc(heading)}</span></div>
     <div data-ws-form="1" style="display:flex;flex-direction:column;gap:8px">
       <div style="display:flex;gap:6px;flex-wrap:wrap">
-        <input type="text" class="text-input" style="flex:1;min-width:210px" placeholder="~/projects/my-bmad-app or ~/projects (to scan subfolders)" data-ws-input value="${esc(state.addWsDraft)}" ${busy ? 'disabled' : ''} />
+        <input type="text" class="text-input" style="flex:1;min-width:220px" placeholder="~/projects/my-app, ~/projects (scan), or owner/repo[@branch]" data-ws-input value="${esc(state.addWsDraft)}" ${busy ? 'disabled' : ''} />
         <button type="button" class="btn btn-primary" data-add-ws="1" ${busy ? 'disabled' : ''}>${busy ? 'Working…' : 'Open Workspace'}</button>
-        <button type="button" class="btn" data-scan-folder="1" ${busy ? 'disabled' : ''} title="Scan subfolders (up to 3 levels) for BMAD v7+ projects">${icon('folder', 'icon-sm')} Scan Folder</button>
+        <button type="button" class="btn" data-scan-folder="1" ${busy ? 'disabled' : ''} title="Scan local subfolders (up to 3 levels) for BMAD v7+ projects">${icon('folder', 'icon-sm')} Scan Folder</button>
       </div>
       <div class="split-actions">
         <button type="button" class="btn btn-sm" data-discover-projects="1" ${busy ? 'disabled' : ''}>${icon('compass', 'icon-sm')} Auto-Discover Antigravity Projects</button>
-        ${!compact ? '<span class="field-desc">Checks Antigravity project configs, recent workspaces, and supports <code>~</code> paths.</span>' : ''}
+        ${!compact ? '<span class="field-desc">Supports local paths (<code>~</code>), parent folder scans, and remote GitHub repos (<code>owner/repo</code>, <code>https://github.com/...</code>).</span>' : ''}
       </div>
       ${state.wsActionError ? `<div class="warning-banner" style="padding:6px 9px;font-size:11.5px">${esc(state.wsActionError)}</div>` : ''}
-      ${state.wsActionInfo ? `<div class="field-desc" style="color:var(--ag-info);font-weight:600">${esc(state.wsActionInfo)}</div>` : ''}
+      ${state.wsActionInfo ? `<div class="field-desc" style="color:var(--ag-info);font-weight:500">${esc(state.wsActionInfo)}</div>` : ''}
     </div>
   `
 }
@@ -1020,7 +1094,9 @@ function render() {
   const init = snap?.selectedInitiative ?? null
   const live = snap?.live ?? { activeCount: 0, parallelCount: 0, totalTracked: 0, agents: [], activeByTicket: {}, warnings: [], events: [] }
   const portfolio = snap?.portfolio ?? []
-  const settings = snap?.settings ?? { hooks: {}, live: {}, ui: {} }
+  const settings = snap?.settings ?? { hooks: {}, live: {}, remote: {}, ui: {} }
+  const remoteStatus = snap?.remoteStatus ?? null
+  const remoteError = snap?.remoteError ?? null
 
   let bodyHtml = ''
   if (state.error) {
@@ -1029,15 +1105,16 @@ function render() {
     bodyHtml = `<div class="empty-box">
       <strong>BMAD v6 project detected (${esc(project.workspacePath ?? '')})</strong>
       <div class="field-desc">This plugin targets <strong>BMAD v7+</strong> ticket stores (<code>_bmad/config.toml</code> + <code>tickets.toml</code>). Upgrade the project to BMAD v7 or open another workspace below.</div>
-      ${renderWorkspaceFinderBox({ heading: 'Switch or Scan for BMAD v7+ Projects', compact: true })}
+      ${renderWorkspaceFinderBox({ heading: 'Switch or scan for BMAD v7+ projects', compact: true })}
     </div>`
   } else if (project.version === 'none' && state.tab !== 'settings' && state.tab !== 'initiatives') {
     bodyHtml = `<div class="empty-box">
       <strong>${project.workspacePath ? `No BMAD v7+ store found in ${esc(project.workspaceName)}` : 'No BMAD v7+ project selected yet'}</strong>
+      ${remoteError ? `<div class="warning-banner" style="text-align:left;width:min(540px,100%)">${esc(remoteError)}</div>` : ''}
       <div class="field-desc">${project.workspacePath
-        ? `Checked <code>${esc(project.workspacePath)}/_bmad/config.toml</code>. If your BMAD projects live in subfolders here, click <strong>Scan Folder</strong>, or enter a project path below.`
-        : 'Click <strong>Auto-Discover Antigravity Projects</strong> to scan your Antigravity projects, or enter a BMAD v7+ project path (or parent folder to scan) below.'}</div>
-      ${renderWorkspaceFinderBox({ heading: 'Workspace Path or Parent Folder', compact: true })}
+        ? `Checked <code>${esc(project.workspacePath)}</code> for <code>_bmad/config.toml</code>. Enter a local folder, parent folder to scan, or GitHub <code>owner/repo</code> below.`
+        : 'Click <strong>Auto-Discover Antigravity Projects</strong> to scan local & GitHub Antigravity projects, or enter a path / <code>owner/repo</code> below.'}</div>
+      ${renderWorkspaceFinderBox({ heading: 'Local path, parent folder, or GitHub owner/repo', compact: true })}
     </div>`
   } else if (state.tab === 'status') {
     bodyHtml = renderStatusView(init, live, settings)
@@ -1050,9 +1127,9 @@ function render() {
   } else if (state.tab === 'epics') {
     bodyHtml = renderEpicsView(init, live)
   } else if (state.tab === 'initiatives') {
-    bodyHtml = `${renderInitiativesView(project, portfolio)}<div class="card" style="margin-top:4px">${renderWorkspaceFinderBox({ heading: 'Add or Scan More BMAD Projects' })}</div>`
+    bodyHtml = `${renderInitiativesView(project, portfolio)}<div class="card" style="margin-top:4px">${renderWorkspaceFinderBox({ heading: 'Add or scan more BMAD projects' })}</div>`
   } else if (state.tab === 'settings') {
-    bodyHtml = renderSettingsView(settings)
+    bodyHtml = renderSettingsView(settings, remoteStatus)
   }
 
   const gapCount = (init?.health?.unfinished ?? 0) + (init?.health?.contradictions ?? 0)
@@ -1066,6 +1143,7 @@ function render() {
           ${project.summaries.length > 0 ? `<select class="ws-select" data-quick-init aria-label="Select initiative">
             ${project.summaries.map((s) => `<option value="${esc(s.slug)}" ${s.selected ? 'selected' : ''}>${esc(s.slug)}${s.active ? ' ★' : ''}</option>`).join('')}
           </select>` : (project.workspaceName ? `<span class="tag">${esc(project.workspaceName)}</span>` : '')}
+          ${project.workspaceKind === 'github' ? `<span class="tag" data-tone="info" title="${esc(project.workspacePath ?? '')}">${icon('cloud', 'icon-sm')} ${esc(project.workspaceName ?? 'GitHub')}${project.remoteRef ? ` · ${esc(project.remoteRef)}` : ''}</span>` : ''}
         </div>
         <div class="topbar-actions">
           <button type="button" class="live-pill" data-active="${live.activeCount > 0}" data-jump-tab="live" title="Open real-time Antigravity agent graph">
@@ -1220,8 +1298,18 @@ document.addEventListener('click', (event) => {
   }
 
   if (target.dataset.refresh) {
-    void pollNow({ quiet: false })
+    void pollNow({ quiet: false, forceRefresh: true })
     showToast('Refreshed')
+    return
+  }
+
+  if (target.dataset.copyHostTokens) {
+    const dump = JSON.stringify({
+      theme: state.hostContext?.theme ?? null,
+      variables: state.hostContext?.styles?.variables ?? {},
+      safeAreaInsets: state.hostContext?.safeAreaInsets ?? null,
+    }, null, 2)
+    void copyText(dump).then((ok) => showToast(ok ? 'Copied host tokens JSON' : 'Copy failed'))
     return
   }
 
@@ -1455,6 +1543,7 @@ async function saveSettingPatch(patch) {
 
 function applyHostTheme(ctx) {
   if (!ctx) return
+  state.hostContext = ctx
   if (ctx.theme) {
     applyDocumentTheme(ctx.theme)
     document.documentElement.dataset.theme = ctx.theme
@@ -1464,6 +1553,9 @@ function applyHostTheme(ctx) {
   if (ctx.safeAreaInsets) {
     const { top = 0, right = 0, bottom = 0, left = 0 } = ctx.safeAreaInsets
     document.body.style.padding = `${top}px ${right}px ${bottom}px ${left}px`
+  }
+  if (state.tab === 'settings' && state.snapshot) {
+    render()
   }
 }
 

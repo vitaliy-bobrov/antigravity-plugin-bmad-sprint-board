@@ -27,10 +27,11 @@ import {
   registerAppTool,
 } from '@modelcontextprotocol/ext-apps/server'
 import { z } from 'zod'
-import { formatTextReport } from '../core/index.js'
+import { formatTextReport, parseGitHubWorkspace } from '../core/index.js'
 import {
   expandUserPath,
   loadSettings,
+  normalizeWorkspaceId,
   recordWorkspace,
   removeWorkspace,
   resolveDataDir,
@@ -530,6 +531,7 @@ export function createBmadServer(options = {}) {
           workspacePath: z.string().optional(),
           initiative: z.string().optional(),
           includePortfolio: z.boolean().optional(),
+          forceRefresh: z.boolean().optional(),
         },
         annotations: { readOnlyHint: true, openWorldHint: false },
         _meta: { ui: { visibility: ['app'] } },
@@ -543,6 +545,7 @@ export function createBmadServer(options = {}) {
             initiativeSlug: args.initiative ?? null,
             mcpRoots: roots,
             includePortfolio: args.includePortfolio !== false,
+            forceRefresh: Boolean(args.forceRefresh),
             geminiDir: opts.geminiDir,
           })
           return uiOk(snapshot)
@@ -559,7 +562,7 @@ export function createBmadServer(options = {}) {
       'bmad_ui_discover_projects',
       {
         title: 'Discover Antigravity BMAD Projects',
-        description: 'Force-scan Antigravity project configs and conversation metadata for BMAD v7+ workspaces.',
+        description: 'Force-scan Antigravity project configs and conversation metadata for local & remote GitHub BMAD v7+ workspaces.',
         inputSchema: {},
         annotations: { readOnlyHint: true, openWorldHint: false },
         _meta: { ui: { visibility: ['app'] } },
@@ -624,7 +627,7 @@ export function createBmadServer(options = {}) {
       'bmad_ui_select_workspace',
       {
         title: 'Select BMAD Workspace',
-        description: 'Switch or add/pin a BMAD project workspace in the UI (expands ~ and strips quotes).',
+        description: 'Switch or add/pin a local folder or remote GitHub BMAD workspace (`owner/repo`, `owner/repo@branch`, `https://github.com/owner/repo`).',
         inputSchema: {
           workspacePath: z.string(),
           pin: z.boolean().optional(),
@@ -633,8 +636,30 @@ export function createBmadServer(options = {}) {
       },
       async (args) => {
         try {
+          const gh = parseGitHubWorkspace(args.workspacePath)
+          if (gh) {
+            const currentSettings = loadSettings(opts.dataDir)
+            if (!currentSettings.remote?.enableGitHubProjects) {
+              return uiFail('Remote GitHub projects are disabled in Settings. Enable "Remote GitHub projects" in the Settings tab to inspect GitHub repos.')
+            }
+            const snapshot = await loadBoardSnapshot({
+              dataDir: opts.dataDir,
+              workspacePath: gh.id,
+              includePortfolio: true,
+              forceRefresh: true,
+              geminiDir: opts.geminiDir,
+            })
+            recordWorkspace(opts.dataDir, gh.id, {
+              bmadVersion: snapshot.project?.version ?? null,
+              pin: Boolean(args.pin),
+            })
+            updateSettings(opts.dataDir, { workspaces: { selectedWorkspace: gh.id } })
+            snapshot.settings = loadSettings(opts.dataDir)
+            return uiOk(snapshot)
+          }
+
           const abs = expandUserPath(args.workspacePath)
-          if (!abs) return uiFail('Please enter a workspace folder path.')
+          if (!abs) return uiFail('Please enter a workspace folder path or GitHub owner/repo.')
           if (!fs.existsSync(abs) || !fs.statSync(abs).isDirectory()) {
             return uiFail(`Directory not found: ${abs}`)
           }
@@ -668,7 +693,7 @@ export function createBmadServer(options = {}) {
       },
       async (args) => {
         try {
-          const nextSettings = removeWorkspace(opts.dataDir, expandUserPath(args.workspacePath))
+          const nextSettings = removeWorkspace(opts.dataDir, normalizeWorkspaceId(args.workspacePath))
           const snapshot = await loadBoardSnapshot({
             dataDir: opts.dataDir,
             workspacePath: nextSettings.workspaces.selectedWorkspace,
@@ -721,7 +746,7 @@ export function createBmadServer(options = {}) {
       'bmad_ui_update_settings',
       {
         title: 'Update Plugin Settings',
-        description: 'Persist configurable hook, live-graph, and UI settings under PLUGIN_DATA.',
+        description: 'Persist configurable hook, remote GitHub, live-graph, and UI settings under PLUGIN_DATA.',
         inputSchema: {
           hooks: z.object({
             trackWorkspaceOnSessionStart: z.boolean().optional(),
@@ -734,6 +759,11 @@ export function createBmadServer(options = {}) {
             pollIntervalMs: z.number().min(0).max(60000).optional(),
             staleAgentTimeoutSec: z.number().min(15).max(3600).optional(),
             autoSyncModelContext: z.boolean().optional(),
+          }).optional(),
+          remote: z.object({
+            enableGitHubProjects: z.boolean().optional(),
+            autoDiscoverGitHub: z.boolean().optional(),
+            cacheTtlSec: z.number().min(10).max(600).optional(),
           }).optional(),
           ui: z.object({
             defaultAskMode: z.enum(['current', 'new', 'copy']).optional(),
@@ -760,7 +790,7 @@ export function createBmadServer(options = {}) {
       'bmad_ui_read_file_preview',
       {
         title: 'Read-Only Ticket File Preview',
-        description: 'Read a BMAD markdown or TOML file inside the selected workspace for in-app preview.',
+        description: 'Read a BMAD markdown or TOML file inside the selected local or remote GitHub workspace for in-app preview.',
         inputSchema: {
           workspacePath: z.string().optional(),
           filePath: z.string(),
@@ -772,7 +802,7 @@ export function createBmadServer(options = {}) {
         try {
           const settings = loadSettings(opts.dataDir)
           const ws = args.workspacePath ?? settings.workspaces.selectedWorkspace ?? opts.defaultWorkspace
-          const preview = await readSafeFilePreview(ws, args.filePath)
+          const preview = await readSafeFilePreview(ws, args.filePath, { settings })
           return uiOk(preview)
         } catch (err) {
           return uiFail(err instanceof Error ? err.message : String(err))
