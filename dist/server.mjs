@@ -38338,6 +38338,111 @@ function buildNextStepAction(initiative, step) {
   }
   return null;
 }
+function buildSerializedNextAction(init, kind, ticket, epic) {
+  if (kind === "continue" && ticket) {
+    const fileHint = ticket.planFile?.path ?? ticket.leafFile?.path ?? "";
+    return {
+      kind: "continue",
+      label: `Continue ${ticket.ref}: ${ticket.title}`,
+      ticketRef: ticket.ref,
+      epicSlug: ticket.epicSlug ?? epic?.slug ?? null,
+      status: ticket.status,
+      filePath: fileHint || null,
+      prompt: `Continue BMAD ticket ${ticket.ref} ("${ticket.title}", currently ${ticket.status}) in initiative ${init.slug}` + (fileHint ? ` (${fileHint})` : "") + ". Inspect the current plan/ticket, finish any remaining work or review patches, and update the ticket status accurately."
+    };
+  }
+  if (kind === "start" && ticket) {
+    const fileHint = ticket.leafFile?.path ?? "";
+    return {
+      kind: "start",
+      label: `Start ${ticket.ref}: ${ticket.title}`,
+      ticketRef: ticket.ref,
+      epicSlug: ticket.epicSlug ?? epic?.slug ?? null,
+      status: ticket.status,
+      filePath: fileHint || null,
+      prompt: `Start BMAD ticket ${ticket.ref} ("${ticket.title}") in initiative ${init.slug}` + (fileHint ? ` (${fileHint})` : "") + ". Its dependencies are settled; create or update the implementation plan and build it according to BMAD v7 workflow."
+    };
+  }
+  if (kind === "slice" && epic) {
+    return {
+      kind: "slice",
+      label: `Plan stories for "${epic.title}"`,
+      ticketRef: null,
+      epicSlug: epic.slug,
+      status: epic.status,
+      filePath: epic.folder ? `${epic.folder}/${epic.slug}.md` : null,
+      prompt: `/bmad-agent-po Plan epic ${epic.slug} ("${epic.title}") in initiative ${init.slug}. Its ticket store lists no stories yet: refine it and write its stories.`
+    };
+  }
+  return null;
+}
+function computeNextStepLiveContext(init, activeByTicket = {}, { excludeActive = false } = {}) {
+  if (!init) {
+    return {
+      next: null,
+      activeAgentsOnNext: [],
+      adjacentActiveAgents: [],
+      nextUncontested: null
+    };
+  }
+  const epics = init.epics ?? [];
+  const allTickets = epics.flatMap((epic) => (epic.tickets ?? []).map((ticket) => ({ ticket, epic })));
+  const settledRefs = new Set(
+    allTickets.filter(({ ticket }) => ticket.settled || SETTLED.has(ticket.status)).map(({ ticket }) => ticket.ref)
+  );
+  const activeFor = (ref) => ref && Array.isArray(activeByTicket?.[ref]) ? activeByTicket[ref] : [];
+  const findUncontested = () => {
+    const openUncontested = allTickets.filter(({ ticket }) => !(ticket.settled || SETTLED.has(ticket.status)) && activeFor(ticket.ref).length === 0);
+    const running = openUncontested.find(({ ticket }) => ticket.status === "in-progress" || ticket.status === "review");
+    if (running) return buildSerializedNextAction(init, "continue", running.ticket, running.epic);
+    const ready = openUncontested.find(({ ticket }) => ticket.status !== "unknown" && (ticket.after ?? []).every((dep) => settledRefs.has(dep)));
+    if (ready) return buildSerializedNextAction(init, "start", ready.ticket, ready.epic);
+    const unsliced = epics.find((epic) => (epic.tickets?.length ?? 0) === 0);
+    if (unsliced) return buildSerializedNextAction(init, "slice", null, unsliced);
+    return null;
+  };
+  const findAdjacent = (ticketRef) => {
+    if (!ticketRef) return [];
+    const target = allTickets.find(({ ticket }) => ticket.ref === ticketRef)?.ticket ?? null;
+    const results = [];
+    const seen = /* @__PURE__ */ new Set();
+    const pushAdj = (ref, relation) => {
+      if (!ref || ref === ticketRef) return;
+      const key = `${ref}:${relation}`;
+      if (seen.has(key)) return;
+      const agents = activeFor(ref);
+      if (agents.length === 0) return;
+      seen.add(key);
+      results.push({ ticketRef: ref, relation, agents });
+    };
+    for (const dep of target?.after ?? []) {
+      pushAdj(dep, "upstream");
+    }
+    for (const { ticket } of allTickets) {
+      if ((ticket.after ?? []).includes(ticketRef)) {
+        pushAdj(ticket.ref, "downstream");
+      }
+    }
+    return results;
+  };
+  const primaryNext = init.next ?? null;
+  const primaryActive = primaryNext?.ticketRef ? activeFor(primaryNext.ticketRef) : [];
+  if (excludeActive) {
+    const uncontested = primaryActive.length === 0 ? primaryNext : findUncontested();
+    return {
+      next: uncontested,
+      activeAgentsOnNext: uncontested?.ticketRef ? activeFor(uncontested.ticketRef) : [],
+      adjacentActiveAgents: findAdjacent(uncontested?.ticketRef ?? null),
+      nextUncontested: uncontested
+    };
+  }
+  return {
+    next: primaryNext,
+    activeAgentsOnNext: primaryActive,
+    adjacentActiveAgents: findAdjacent(primaryNext?.ticketRef ?? null),
+    nextUncontested: primaryActive.length > 0 ? findUncontested() : null
+  };
+}
 function serializeInitiative(initiative, rootDir = null) {
   const { gaps, unverifiable } = detectInitiative(initiative);
   const sortedGaps = [...gaps].sort((a, b) => {
@@ -40142,7 +40247,7 @@ function createBmadServer(options = {}) {
   };
   const server = new McpServer({
     name: "bmad-sprint-board",
-    version: "1.1.6"
+    version: "1.1.7"
   });
   let cachedRoots = [];
   let clientIsExplicitCli = false;
@@ -40346,10 +40451,11 @@ function createBmadServer(options = {}) {
     "bmad_next",
     {
       title: "BMAD Next Step",
-      description: "Return the single deterministic next step for the active BMAD v7 initiative (following tickets.py order: continue open in-progress/review -> start ready ticket whose `after` deps are settled -> slice unsliced epic).",
+      description: "Return the single deterministic next step for the active BMAD v7 initiative (following tickets.py order: continue open in-progress/review -> start ready ticket whose `after` deps are settled -> slice unsliced epic), plus active agents on the ticket, active agents on upstream/downstream dependencies, and the next uncontested step when busy.",
       inputSchema: {
         workspacePath: external_exports.string().optional().describe("Optional workspace root path."),
-        initiative: external_exports.string().optional().describe("Optional initiative slug.")
+        initiative: external_exports.string().optional().describe("Optional initiative slug."),
+        excludeActive: external_exports.boolean().optional().describe("When true, skip tickets already worked on by another active agent and return the next uncontested step.")
       },
       annotations: { readOnlyHint: true, openWorldHint: false }
     },
@@ -40364,18 +40470,45 @@ function createBmadServer(options = {}) {
         geminiDir: opts.geminiDir
       });
       const init = snapshot.selectedInitiative;
-      const next = init?.next ?? null;
-      const activeOnNext = next?.ticketRef ? snapshot.live.activeByTicket[next.ticketRef] ?? [] : [];
-      const text = !init ? formatTextReport(snapshot.project) : next ? `NEXT (${init.slug}): ${next.label}
-Prompt: ${next.prompt}` + (activeOnNext.length > 0 ? `
-Currently worked on by: ${activeOnNext.map((a) => a.name).join(", ")}` : "") : `No next action remaining in ${init.slug} (${init.counts.settled}/${init.counts.tickets} tickets settled).`;
+      const {
+        next,
+        activeAgentsOnNext,
+        adjacentActiveAgents,
+        nextUncontested
+      } = computeNextStepLiveContext(init, snapshot.live.activeByTicket, {
+        excludeActive: Boolean(args.excludeActive)
+      });
+      let text;
+      if (!init) {
+        text = formatTextReport(snapshot.project);
+      } else if (next) {
+        const lines = [
+          `NEXT (${init.slug}): ${next.label}`,
+          `Prompt: ${next.prompt}`
+        ];
+        if (activeAgentsOnNext.length > 0) {
+          lines.push(`Currently worked on by: ${activeAgentsOnNext.map((a) => a.name).join(", ")}`);
+          lines.push(
+            nextUncontested ? `Next uncontested step: ${nextUncontested.label}` : "Next uncontested step: none (all ready tickets are currently worked on)"
+          );
+        }
+        if (adjacentActiveAgents.length > 0) {
+          const adjSummary = adjacentActiveAgents.map((item) => `${item.ticketRef} (${item.relation}): ${item.agents.map((a) => a.name).join(", ")}`).join("; ");
+          lines.push(`Active agents on adjacent dependencies: ${adjSummary}`);
+        }
+        text = lines.join("\n");
+      } else {
+        text = args.excludeActive ? `No uncontested next action remaining in ${init.slug} (${init.counts.settled}/${init.counts.tickets} tickets settled).` : `No next action remaining in ${init.slug} (${init.counts.settled}/${init.counts.tickets} tickets settled).`;
+      }
       return {
         content: [{ type: "text", text }],
         structuredContent: {
           workspacePath: snapshot.project.workspacePath,
           initiative: init?.slug ?? null,
           next,
-          activeAgentsOnNext: activeOnNext
+          activeAgentsOnNext,
+          adjacentActiveAgents,
+          nextUncontested
         }
       };
     }

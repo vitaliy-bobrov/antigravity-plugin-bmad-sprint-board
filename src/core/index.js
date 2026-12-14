@@ -30,4 +30,10 @@ export {
   parseGitHubWorkspace,
   probeRemoteBmadQuick,
 } from './github-io.js'
-export { buildNextStepAction, formatTextReport, serializeInitiative, serializeProject } from './serialize.js'
+export {
+  buildNextStepAction,
+  computeNextStepLiveContext,
+  formatTextReport,
+  serializeInitiative,
+  serializeProject,
+} from './serialize.js'

@@ -27,7 +27,7 @@ import {
   registerAppTool,
 } from '@modelcontextprotocol/ext-apps/server'
 import { z } from 'zod'
-import { formatTextReport, parseGitHubWorkspace } from '../core/index.js'
+import { computeNextStepLiveContext, formatTextReport, parseGitHubWorkspace } from '../core/index.js'
 import {
   expandUserPath,
   loadSettings,
@@ -189,7 +189,7 @@ export function createBmadServer(options = {}) {
 
   const server = new McpServer({
     name: 'bmad-sprint-board',
-    version: '1.1.6',
+    version: '1.1.7',
   })
 
   let cachedRoots = []
@@ -412,10 +412,11 @@ export function createBmadServer(options = {}) {
     'bmad_next',
     {
       title: 'BMAD Next Step',
-      description: 'Return the single deterministic next step for the active BMAD v7 initiative (following tickets.py order: continue open in-progress/review -> start ready ticket whose `after` deps are settled -> slice unsliced epic).',
+      description: 'Return the single deterministic next step for the active BMAD v7 initiative (following tickets.py order: continue open in-progress/review -> start ready ticket whose `after` deps are settled -> slice unsliced epic), plus active agents on the ticket, active agents on upstream/downstream dependencies, and the next uncontested step when busy.',
       inputSchema: {
         workspacePath: z.string().optional().describe('Optional workspace root path.'),
         initiative: z.string().optional().describe('Optional initiative slug.'),
+        excludeActive: z.boolean().optional().describe('When true, skip tickets already worked on by another active agent and return the next uncontested step.'),
       },
       annotations: { readOnlyHint: true, openWorldHint: false },
     },
@@ -430,21 +431,53 @@ export function createBmadServer(options = {}) {
         geminiDir: opts.geminiDir,
       })
       const init = snapshot.selectedInitiative
-      const next = init?.next ?? null
-      const activeOnNext = next?.ticketRef ? (snapshot.live.activeByTicket[next.ticketRef] ?? []) : []
-      const text = !init
-        ? formatTextReport(snapshot.project)
-        : next
-          ? `NEXT (${init.slug}): ${next.label}\nPrompt: ${next.prompt}`
-            + (activeOnNext.length > 0 ? `\nCurrently worked on by: ${activeOnNext.map((a) => a.name).join(', ')}` : '')
+      const {
+        next,
+        activeAgentsOnNext,
+        adjacentActiveAgents,
+        nextUncontested,
+      } = computeNextStepLiveContext(init, snapshot.live.activeByTicket, {
+        excludeActive: Boolean(args.excludeActive),
+      })
+
+      let text
+      if (!init) {
+        text = formatTextReport(snapshot.project)
+      } else if (next) {
+        const lines = [
+          `NEXT (${init.slug}): ${next.label}`,
+          `Prompt: ${next.prompt}`,
+        ]
+        if (activeAgentsOnNext.length > 0) {
+          lines.push(`Currently worked on by: ${activeAgentsOnNext.map((a) => a.name).join(', ')}`)
+          lines.push(
+            nextUncontested
+              ? `Next uncontested step: ${nextUncontested.label}`
+              : 'Next uncontested step: none (all ready tickets are currently worked on)',
+          )
+        }
+        if (adjacentActiveAgents.length > 0) {
+          const adjSummary = adjacentActiveAgents
+            .map((item) => `${item.ticketRef} (${item.relation}): ${item.agents.map((a) => a.name).join(', ')}`)
+            .join('; ')
+          lines.push(`Active agents on adjacent dependencies: ${adjSummary}`)
+        }
+        text = lines.join('\n')
+      } else {
+        text = args.excludeActive
+          ? `No uncontested next action remaining in ${init.slug} (${init.counts.settled}/${init.counts.tickets} tickets settled).`
           : `No next action remaining in ${init.slug} (${init.counts.settled}/${init.counts.tickets} tickets settled).`
+      }
+
       return {
         content: [{ type: 'text', text }],
         structuredContent: {
           workspacePath: snapshot.project.workspacePath,
           initiative: init?.slug ?? null,
           next,
-          activeAgentsOnNext: activeOnNext,
+          activeAgentsOnNext,
+          adjacentActiveAgents,
+          nextUncontested,
         },
       }
     },

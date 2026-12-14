@@ -34,6 +34,7 @@ import {
   scanDirectoryForBmad,
 } from '../src/server/discovery.js'
 import {
+  computeNextStepLiveContext,
   createGitHubIo,
   createNodeIo,
   parseGitHubWorkspace,
@@ -997,6 +998,155 @@ test('live agents and recent actions strictly isolate per selected project (no l
   assert.equal(snapRemote.live.activeCount, 0)
   assert.equal(snapRemote.live.agents.length, 0)
   assert.equal(snapRemote.live.events.length, 0)
+})
+
+test('computeNextStepLiveContext and bmad_next report adjacentActiveAgents, nextUncontested, and excludeActive', async () => {
+  const ws = createTempDir('bmad-next-ctx-')
+  const dataDir = createTempDir('bmad-next-data-')
+  writeFile(ws, '_bmad/config.toml', '[core]\noutput_folder = "{project-root}/_bmad-output"\n')
+  writeFile(ws, '_bmad-output/initiative-alpha/initiative-alpha.md', '---\ntype: initiative\ntitle: Alpha\nstatus: in-progress\n---\n')
+  writeFile(ws, '_bmad-output/initiative-alpha/tickets/tickets.toml', '[[epic]]\nid = 1\nslug = "epic-core"\ntitle = "Core"\n')
+  writeFile(ws, '_bmad-output/initiative-alpha/tickets/epic-core/epic-core.md', '---\ntype: epic\ntitle: Core\nstatus: in-progress\n---\n')
+  writeFile(
+    ws,
+    '_bmad-output/initiative-alpha/tickets/epic-core/tickets/tickets.toml',
+    [
+      '[[entry]]',
+      'id = 1',
+      'type = "story"',
+      'title = "Base schema"',
+      '',
+      '[[entry]]',
+      'id = 2',
+      'type = "story"',
+      'title = "Auth handler"',
+      'after = ["1.1"]',
+      '',
+      '[[entry]]',
+      'id = 3',
+      'type = "story"',
+      'title = "Downstream consumer"',
+      'after = ["1.2"]',
+      '',
+      '[[entry]]',
+      'id = 4',
+      'type = "story"',
+      'title = "Independent billing story"',
+      'after = ["1.1"]',
+      '',
+    ].join('\n'),
+  )
+  writeFile(ws, '_bmad-output/initiative-alpha/tickets/epic-core/tickets/story-base-schema.md', '---\ntype: story\nid: 1\nstatus: done\n---\n')
+  writeFile(ws, '_bmad-output/initiative-alpha/tickets/epic-core/tickets/story-auth-handler.md', '---\ntype: story\nid: 2\nstatus: in-progress\n---\n')
+  writeFile(ws, '_bmad-output/initiative-alpha/tickets/epic-core/tickets/story-downstream-consumer.md', '---\ntype: story\nid: 3\nstatus: ready-for-dev\n---\n')
+  writeFile(ws, '_bmad-output/initiative-alpha/tickets/epic-core/tickets/story-independent-billing-story.md', '---\ntype: story\nid: 4\nstatus: ready-for-dev\n---\n')
+
+  const ticketsDir = path.join(ws, '_bmad-output', 'initiative-alpha', 'tickets', 'epic-core', 'tickets')
+  const now = Date.now()
+  recordHookEvent(dataDir, {
+    event: 'PreToolUse',
+    conversationId: 'conv-primary',
+    workspacePaths: [ws],
+    toolName: 'replace_file_content',
+    toolInput: { TargetFile: path.join(ticketsDir, 'story-auth-handler.md') },
+    lastUserInput: 'Working on ticket 1.2',
+  }, now)
+  recordHookEvent(dataDir, {
+    event: 'PreToolUse',
+    conversationId: 'conv-upstream',
+    workspacePaths: [ws],
+    toolName: 'view_file',
+    toolInput: { AbsolutePath: path.join(ticketsDir, 'story-base-schema.md') },
+    lastUserInput: 'Double checking ticket 1.1 schema',
+  }, now)
+  recordHookEvent(dataDir, {
+    event: 'PreToolUse',
+    conversationId: 'conv-downstream',
+    workspacePaths: [ws],
+    toolName: 'replace_file_content',
+    toolInput: { TargetFile: path.join(ticketsDir, 'story-downstream-consumer.md') },
+    lastUserInput: 'Preparing ticket 1.3',
+  }, now)
+
+  // Unit check via computeNextStepLiveContext
+  const scan = await scanProject(createNodeIo(ws))
+  const serialized = serializeProject(scan, ws)
+  const init = serialized.initiatives[0]
+  const ctx = computeNextStepLiveContext(init, {
+    '1.1': [{ id: 'conv-upstream', name: 'Upstream Agent' }],
+    '1.2': [{ id: 'conv-primary', name: 'Primary Agent' }],
+    '1.3': [{ id: 'conv-downstream', name: 'Downstream Agent' }],
+  })
+  assert.equal(ctx.next.ticketRef, '1.2')
+  assert.equal(ctx.activeAgentsOnNext.length, 1)
+  assert.equal(ctx.nextUncontested.ticketRef, '1.4')
+  assert.deepEqual(
+    ctx.adjacentActiveAgents.map((a) => `${a.ticketRef}:${a.relation}`),
+    ['1.1:upstream', '1.3:downstream'],
+  )
+
+  const ctxExcluded = computeNextStepLiveContext(init, {
+    '1.1': [{ id: 'conv-upstream', name: 'Upstream Agent' }],
+    '1.2': [{ id: 'conv-primary', name: 'Primary Agent' }],
+    '1.3': [{ id: 'conv-downstream', name: 'Downstream Agent' }],
+  }, { excludeActive: true })
+  assert.equal(ctxExcluded.next.ticketRef, '1.4')
+  assert.equal(ctxExcluded.activeAgentsOnNext.length, 0)
+  assert.deepEqual(
+    ctxExcluded.adjacentActiveAgents.map((a) => `${a.ticketRef}:${a.relation}`),
+    ['1.1:upstream'],
+  )
+
+  // End-to-end check via bundled dist/server.mjs bmad_next tool
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [path.join(ROOT, 'dist', 'server.mjs')],
+    env: {
+      ...process.env,
+      PLUGIN_DATA: dataDir,
+      BMAD_BOARD_WORKSPACE: ws,
+    },
+  })
+  const client = new Client({ name: 'test-next-ctx', version: '1.0.0' })
+  try {
+    await client.connect(transport)
+    const res = await client.callTool({
+      name: 'bmad_next',
+      arguments: { workspacePath: ws },
+    })
+    assert.equal(res.structuredContent.next.ticketRef, '1.2')
+    assert.equal(res.structuredContent.activeAgentsOnNext.length, 1)
+    assert.equal(res.structuredContent.nextUncontested.ticketRef, '1.4')
+    assert.deepEqual(
+      res.structuredContent.adjacentActiveAgents.map((a) => `${a.ticketRef}:${a.relation}`),
+      ['1.1:upstream', '1.3:downstream'],
+    )
+    assert.match(res.content[0].text, /Next uncontested step: Start 1\.4/)
+    assert.match(res.content[0].text, /Active agents on adjacent dependencies:/)
+
+    const resUncontested = await client.callTool({
+      name: 'bmad_next',
+      arguments: { workspacePath: ws, excludeActive: true },
+    })
+    assert.equal(resUncontested.structuredContent.next.ticketRef, '1.4')
+    assert.equal(resUncontested.structuredContent.activeAgentsOnNext.length, 0)
+  } finally {
+    await client.close()
+  }
+})
+
+test('all plugin skills ship balanced bmad-eval trigger suites under evals/<skill>/triggers.json', () => {
+  for (const skill of ['bmad-board', 'bmad-status', 'bmad-next', 'bmad-triage']) {
+    const filePath = path.join(ROOT, 'evals', skill, 'triggers.json')
+    assert.ok(fs.existsSync(filePath), `missing ${filePath}`)
+    const cases = JSON.parse(fs.readFileSync(filePath, 'utf8'))
+    assert.ok(Array.isArray(cases), `${skill} triggers.json must be a JSON array`)
+    const positives = cases.filter((c) => c && typeof c.query === 'string' && c.query.trim() && c.should_trigger === true)
+    const negatives = cases.filter((c) => c && typeof c.query === 'string' && c.query.trim() && c.should_trigger === false)
+    assert.ok(positives.length >= 8, `${skill} needs at least 8 positive trigger queries`)
+    assert.ok(negatives.length >= 8, `${skill} needs at least 8 negative near-miss trigger queries`)
+    assert.equal(positives.length + negatives.length, cases.length, `${skill} contains malformed trigger entries`)
+  }
 })
 
 

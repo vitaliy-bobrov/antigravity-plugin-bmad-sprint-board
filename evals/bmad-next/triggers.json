@@ -1,0 +1,74 @@
+[
+  {
+    "query": "what is the next BMAD ticket?",
+    "should_trigger": true
+  },
+  {
+    "query": "pick up the next BMAD story",
+    "should_trigger": true
+  },
+  {
+    "query": "what should I work on next in BMAD?",
+    "should_trigger": true
+  },
+  {
+    "query": "find the next ready BMAD ticket in the auth initiative",
+    "should_trigger": true
+  },
+  {
+    "query": "which BMAD ticket is next and is anyone else working on it?",
+    "should_trigger": true
+  },
+  {
+    "query": "grab the next uncontested BMAD story for me",
+    "should_trigger": true
+  },
+  {
+    "query": "what's the authoritative next step in our BMAD backlog?",
+    "should_trigger": true
+  },
+  {
+    "query": "check which BMAD epic needs slicing next",
+    "should_trigger": true
+  },
+  {
+    "query": "recommend the next BMAD ticket to continue or start",
+    "should_trigger": true
+  },
+  {
+    "query": "what's next for dinner tonight?",
+    "should_trigger": false
+  },
+  {
+    "query": "what's the next step after running npm install?",
+    "should_trigger": false
+  },
+  {
+    "query": "open the BMAD kanban board in the side panel",
+    "should_trigger": false
+  },
+  {
+    "query": "how is the BMAD sprint going overall?",
+    "should_trigger": false
+  },
+  {
+    "query": "audit BMAD gaps and fix store contradictions",
+    "should_trigger": false
+  },
+  {
+    "query": "check unticked review patches in settled BMAD tickets",
+    "should_trigger": false
+  },
+  {
+    "query": "show the live agent execution graph",
+    "should_trigger": false
+  },
+  {
+    "query": "explain how BMAD v7 initiatives and epics work",
+    "should_trigger": false
+  },
+  {
+    "query": "refactor the auth middleware to support OAuth PKCE",
+    "should_trigger": false
+  }
+]

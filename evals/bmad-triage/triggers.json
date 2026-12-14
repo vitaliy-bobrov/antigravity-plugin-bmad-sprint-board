@@ -1,0 +1,74 @@
+[
+  {
+    "query": "audit BMAD gaps",
+    "should_trigger": true
+  },
+  {
+    "query": "fix store contradictions in our BMAD initiative",
+    "should_trigger": true
+  },
+  {
+    "query": "check unticked review patches in our BMAD tickets",
+    "should_trigger": true
+  },
+  {
+    "query": "triage all BMAD contradictions and unfinished gaps",
+    "should_trigger": true
+  },
+  {
+    "query": "why does BMAD say Does not add up has 3 findings? help me fix them",
+    "should_trigger": true
+  },
+  {
+    "query": "find orphan plan files and unlisted leaf tickets in the BMAD store",
+    "should_trigger": true
+  },
+  {
+    "query": "reconcile settled BMAD epics that still have open tickets",
+    "should_trigger": true
+  },
+  {
+    "query": "check for uncovered requirements and deferred items in BMAD",
+    "should_trigger": true
+  },
+  {
+    "query": "help me clean up unrecognized ticket statuses in BMAD",
+    "should_trigger": true
+  },
+  {
+    "query": "give me a quick BMAD sprint status summary",
+    "should_trigger": false
+  },
+  {
+    "query": "how is the BMAD sprint going?",
+    "should_trigger": false
+  },
+  {
+    "query": "open the BMAD board on the status tab",
+    "should_trigger": false
+  },
+  {
+    "query": "what is the next BMAD ticket I should work on?",
+    "should_trigger": false
+  },
+  {
+    "query": "show the live agent graph for our BMAD project",
+    "should_trigger": false
+  },
+  {
+    "query": "run a security audit on our npm dependencies",
+    "should_trigger": false
+  },
+  {
+    "query": "triage our open GitHub issues from this week",
+    "should_trigger": false
+  },
+  {
+    "query": "review my pull request diff for bugs",
+    "should_trigger": false
+  },
+  {
+    "query": "create a new BMAD skill with Smithy",
+    "should_trigger": false
+  }
+]

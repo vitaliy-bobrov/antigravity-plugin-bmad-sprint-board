@@ -83,6 +83,139 @@ export function buildNextStepAction(initiative, step) {
   return null
 }
 
+function buildSerializedNextAction(init, kind, ticket, epic) {
+  if (kind === 'continue' && ticket) {
+    const fileHint = ticket.planFile?.path ?? ticket.leafFile?.path ?? ''
+    return {
+      kind: 'continue',
+      label: `Continue ${ticket.ref}: ${ticket.title}`,
+      ticketRef: ticket.ref,
+      epicSlug: ticket.epicSlug ?? epic?.slug ?? null,
+      status: ticket.status,
+      filePath: fileHint || null,
+      prompt: `Continue BMAD ticket ${ticket.ref} ("${ticket.title}", currently ${ticket.status}) in initiative ${init.slug}`
+        + (fileHint ? ` (${fileHint})` : '')
+        + '. Inspect the current plan/ticket, finish any remaining work or review patches, and update the ticket status accurately.',
+    }
+  }
+  if (kind === 'start' && ticket) {
+    const fileHint = ticket.leafFile?.path ?? ''
+    return {
+      kind: 'start',
+      label: `Start ${ticket.ref}: ${ticket.title}`,
+      ticketRef: ticket.ref,
+      epicSlug: ticket.epicSlug ?? epic?.slug ?? null,
+      status: ticket.status,
+      filePath: fileHint || null,
+      prompt: `Start BMAD ticket ${ticket.ref} ("${ticket.title}") in initiative ${init.slug}`
+        + (fileHint ? ` (${fileHint})` : '')
+        + '. Its dependencies are settled; create or update the implementation plan and build it according to BMAD v7 workflow.',
+    }
+  }
+  if (kind === 'slice' && epic) {
+    return {
+      kind: 'slice',
+      label: `Plan stories for "${epic.title}"`,
+      ticketRef: null,
+      epicSlug: epic.slug,
+      status: epic.status,
+      filePath: epic.folder ? `${epic.folder}/${epic.slug}.md` : null,
+      prompt: `/bmad-agent-po Plan epic ${epic.slug} ("${epic.title}") in initiative ${init.slug}. Its ticket store lists no stories yet: refine it and write its stories.`,
+    }
+  }
+  return null
+}
+
+/**
+ * Compute deterministic live-agent collision context around an initiative's
+ * next step: active agents on the recommended ticket, active agents on
+ * upstream (`after`) or downstream dependent tickets, and the next uncontested
+ * step following exact `nextStep` precedence when the primary step is busy.
+ */
+export function computeNextStepLiveContext(init, activeByTicket = {}, { excludeActive = false } = {}) {
+  if (!init) {
+    return {
+      next: null,
+      activeAgentsOnNext: [],
+      adjacentActiveAgents: [],
+      nextUncontested: null,
+    }
+  }
+
+  const epics = init.epics ?? []
+  const allTickets = epics.flatMap((epic) =>
+    (epic.tickets ?? []).map((ticket) => ({ ticket, epic })))
+  const settledRefs = new Set(
+    allTickets
+      .filter(({ ticket }) => ticket.settled || SETTLED.has(ticket.status))
+      .map(({ ticket }) => ticket.ref),
+  )
+  const activeFor = (ref) => (ref && Array.isArray(activeByTicket?.[ref]) ? activeByTicket[ref] : [])
+
+  const findUncontested = () => {
+    const openUncontested = allTickets.filter(({ ticket }) =>
+      !(ticket.settled || SETTLED.has(ticket.status)) && activeFor(ticket.ref).length === 0)
+    const running = openUncontested.find(({ ticket }) => ticket.status === 'in-progress' || ticket.status === 'review')
+    if (running) return buildSerializedNextAction(init, 'continue', running.ticket, running.epic)
+
+    const ready = openUncontested.find(({ ticket }) =>
+      ticket.status !== 'unknown' && (ticket.after ?? []).every((dep) => settledRefs.has(dep)))
+    if (ready) return buildSerializedNextAction(init, 'start', ready.ticket, ready.epic)
+
+    const unsliced = epics.find((epic) => (epic.tickets?.length ?? 0) === 0)
+    if (unsliced) return buildSerializedNextAction(init, 'slice', null, unsliced)
+
+    return null
+  }
+
+  const findAdjacent = (ticketRef) => {
+    if (!ticketRef) return []
+    const target = allTickets.find(({ ticket }) => ticket.ref === ticketRef)?.ticket ?? null
+    const results = []
+    const seen = new Set()
+
+    const pushAdj = (ref, relation) => {
+      if (!ref || ref === ticketRef) return
+      const key = `${ref}:${relation}`
+      if (seen.has(key)) return
+      const agents = activeFor(ref)
+      if (agents.length === 0) return
+      seen.add(key)
+      results.push({ ticketRef: ref, relation, agents })
+    }
+
+    for (const dep of target?.after ?? []) {
+      pushAdj(dep, 'upstream')
+    }
+    for (const { ticket } of allTickets) {
+      if ((ticket.after ?? []).includes(ticketRef)) {
+        pushAdj(ticket.ref, 'downstream')
+      }
+    }
+    return results
+  }
+
+  const primaryNext = init.next ?? null
+  const primaryActive = primaryNext?.ticketRef ? activeFor(primaryNext.ticketRef) : []
+
+  if (excludeActive) {
+    const uncontested = primaryActive.length === 0 ? primaryNext : findUncontested()
+    return {
+      next: uncontested,
+      activeAgentsOnNext: uncontested?.ticketRef ? activeFor(uncontested.ticketRef) : [],
+      adjacentActiveAgents: findAdjacent(uncontested?.ticketRef ?? null),
+      nextUncontested: uncontested,
+    }
+  }
+
+  return {
+    next: primaryNext,
+    activeAgentsOnNext: primaryActive,
+    adjacentActiveAgents: findAdjacent(primaryNext?.ticketRef ?? null),
+    nextUncontested: primaryActive.length > 0 ? findUncontested() : null,
+  }
+}
+
 /**
  * Build a JSON-safe snapshot of a single initiative including gaps, buckets,
  * requirement traceability, lanes, nextStep, and dependency graph edges.

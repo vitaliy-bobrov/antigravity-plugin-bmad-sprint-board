@@ -1,0 +1,74 @@
+[
+  {
+    "query": "open the BMAD board",
+    "should_trigger": true
+  },
+  {
+    "query": "show the BMAD kanban for this workspace",
+    "should_trigger": true
+  },
+  {
+    "query": "show the live agent graph for our BMAD sprint",
+    "should_trigger": true
+  },
+  {
+    "query": "open the BMAD board for acme/payments-api",
+    "should_trigger": true
+  },
+  {
+    "query": "open the BMAD sprint board on the requirements tab",
+    "should_trigger": true
+  },
+  {
+    "query": "launch the BMAD side panel for my-org/checkout@release-2",
+    "should_trigger": true
+  },
+  {
+    "query": "pull up the interactive BMAD board so I can switch initiatives",
+    "should_trigger": true
+  },
+  {
+    "query": "open the BMAD epics view in the panel",
+    "should_trigger": true
+  },
+  {
+    "query": "can you open the BMAD settings panel",
+    "should_trigger": true
+  },
+  {
+    "query": "give me a quick BMAD sprint status summary in chat",
+    "should_trigger": false
+  },
+  {
+    "query": "how is the BMAD sprint going right now?",
+    "should_trigger": false
+  },
+  {
+    "query": "what is the next BMAD ticket I should pick up?",
+    "should_trigger": false
+  },
+  {
+    "query": "audit BMAD gaps and fix store contradictions",
+    "should_trigger": false
+  },
+  {
+    "query": "check unticked review patches in my BMAD store",
+    "should_trigger": false
+  },
+  {
+    "query": "open our Jira kanban board in Chrome",
+    "should_trigger": false
+  },
+  {
+    "query": "render a mermaid dependency graph of my TypeScript modules",
+    "should_trigger": false
+  },
+  {
+    "query": "set up BMAD Method in this repository",
+    "should_trigger": false
+  },
+  {
+    "query": "implement story 2.3 and write unit tests",
+    "should_trigger": false
+  }
+]

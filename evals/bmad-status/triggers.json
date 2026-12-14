@@ -1,0 +1,74 @@
+[
+  {
+    "query": "BMAD sprint status",
+    "should_trigger": true
+  },
+  {
+    "query": "how is the BMAD sprint going?",
+    "should_trigger": true
+  },
+  {
+    "query": "check BMAD progress on the billing initiative",
+    "should_trigger": true
+  },
+  {
+    "query": "give me a quick BMAD health summary for this project",
+    "should_trigger": true
+  },
+  {
+    "query": "how many BMAD tickets are settled vs unfinished?",
+    "should_trigger": true
+  },
+  {
+    "query": "summarize our current BMAD initiative status",
+    "should_trigger": true
+  },
+  {
+    "query": "are any agents actively working on our BMAD sprint right now?",
+    "should_trigger": true
+  },
+  {
+    "query": "show BMAD requirement coverage and sprint progress",
+    "should_trigger": true
+  },
+  {
+    "query": "what's the current BMAD status card look like?",
+    "should_trigger": true
+  },
+  {
+    "query": "open the BMAD board in the side panel",
+    "should_trigger": false
+  },
+  {
+    "query": "show the live agent graph for this repo",
+    "should_trigger": false
+  },
+  {
+    "query": "what is the next BMAD ticket to work on?",
+    "should_trigger": false
+  },
+  {
+    "query": "pick up the next BMAD story and start implementing it",
+    "should_trigger": false
+  },
+  {
+    "query": "audit BMAD gaps and fix store contradictions",
+    "should_trigger": false
+  },
+  {
+    "query": "check unticked review patches across our BMAD tickets",
+    "should_trigger": false
+  },
+  {
+    "query": "check our repository CI health and recent GitHub Actions runs",
+    "should_trigger": false
+  },
+  {
+    "query": "check the health of our production Postgres database",
+    "should_trigger": false
+  },
+  {
+    "query": "write a new BMAD PRD for onboarding",
+    "should_trigger": false
+  }
+]
