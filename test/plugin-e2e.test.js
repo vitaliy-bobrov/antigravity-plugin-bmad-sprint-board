@@ -826,6 +826,72 @@ test('loadBoardSnapshot loads local BMAD projects immediately while remote GitHu
   assert.equal(remoteEntry.remoteStatsDeferred, true, 'non-selected remote repo should not block load with full tree scan')
 })
 
+test('loadBoardSnapshot with deferRemoteScan returns immediately for cold remote GitHub repo and hydrates on follow-up poll', async () => {
+  const { loadBoardSnapshot } = await import('../src/server/workspace.js')
+  const dataDir = createTempDir('bmad-defer-remote-data-')
+  const fakeGemini = createTempDir('bmad-defer-remote-gemini-')
+  const repoId = 'github:acme/cold-remote-sprint-board'
+  recordWorkspace(dataDir, repoId, { bmadVersion: 'v7', selectIfEmpty: true })
+
+  let releaseRemote
+  const remoteGate = new Promise((resolve) => { releaseRemote = resolve })
+  const remoteFiles = {
+    '_bmad/config.toml': '[core]\noutput_folder = "{project-root}/_bmad-output"\n',
+    '_bmad-output/initiative-fast-open/initiative-fast-open.md': '---\ntype: initiative\ntitle: Fast Open\nstatus: in-progress\n---\n',
+    '_bmad-output/initiative-fast-open/tickets/tickets.toml': '[[epic]]\nid = 1\nslug = "epic-shell"\ntitle = "Shell"\n',
+    '_bmad-output/initiative-fast-open/tickets/epic-shell/epic-shell.md': '---\ntype: epic\ntitle: Shell\nparent: initiative-fast-open\n---\n',
+  }
+  const tree = Object.keys(remoteFiles).map((p, i) => ({ path: p, type: 'blob', sha: `s${i}`, size: remoteFiles[p].length }))
+
+  let treeFetches = 0
+  const slowFetch = async (url) => {
+    await remoteGate
+    const u = String(url)
+    if (u.endsWith('/repos/acme/cold-remote-sprint-board')) {
+      return { ok: true, status: 200, json: async () => ({ default_branch: 'main' }) }
+    }
+    if (u.includes('/git/trees/main?recursive=1')) {
+      treeFetches += 1
+      return { ok: true, status: 200, json: async () => ({ tree }) }
+    }
+    if (u.startsWith('https://raw.githubusercontent.com/acme/cold-remote-sprint-board/main/')) {
+      const rel = decodeURIComponent(u.slice('https://raw.githubusercontent.com/acme/cold-remote-sprint-board/main/'.length))
+      if (rel in remoteFiles) return { ok: true, status: 200, text: async () => remoteFiles[rel] }
+    }
+    return { ok: false, status: 404, json: async () => ({}), text: async () => '' }
+  }
+
+  // 1. Initial bmad_open_board call (deferRemoteScan: true) MUST return immediately with remoteLoading: true!
+  const t0 = Date.now()
+  const snap1 = await loadBoardSnapshot({
+    dataDir,
+    geminiDir: fakeGemini,
+    includePortfolio: true,
+    deferRemoteScan: true,
+    githubOptions: { transport: 'public-rest', fetchImpl: slowFetch },
+  })
+  assert.ok(Date.now() - t0 < 500, 'deferRemoteScan should return immediately without blocking on GitHub network')
+  assert.equal(snap1.remoteLoading, true)
+  assert.equal(snap1.project.workspacePath, repoId)
+
+  // 2. Follow-up poll joins the already-in-flight scan and returns the hydrated remote project
+  const pollPromise = loadBoardSnapshot({
+    dataDir,
+    workspacePath: repoId,
+    geminiDir: fakeGemini,
+    includePortfolio: true,
+    deferRemoteScan: false,
+    githubOptions: { transport: 'public-rest', fetchImpl: slowFetch },
+  })
+  releaseRemote()
+  const snap2 = await pollPromise
+  assert.equal(snap2.remoteLoading, false)
+  assert.equal(snap2.project.version, 'v7')
+  assert.equal(snap2.selectedInitiative.slug, 'fast-open')
+  assert.equal(treeFetches, 1, 'should deduplicate in-flight GitHub tree fetch between warm scan and follow-up poll')
+})
+
+
 
 
 

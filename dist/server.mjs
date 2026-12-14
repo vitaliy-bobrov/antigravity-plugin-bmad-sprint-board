@@ -37983,6 +37983,14 @@ function buildErrorHint(target, auth, err) {
   }
   return `Failed to read ${target.displayName} from GitHub: ${msg.slice(0, 180)}`;
 }
+function hasWarmGitHubTree(rawTarget, cacheTtlSec = 30) {
+  const target = typeof rawTarget === "string" ? parseGitHubWorkspace(rawTarget) : rawTarget;
+  if (!target) return false;
+  const cached2 = treeCache.get(target.id);
+  if (!cached2) return false;
+  const ttlMs = Math.max(5, cacheTtlSec) * 1e3;
+  return Date.now() - cached2.fetchedAt < ttlMs;
+}
 async function loadRepoTree(target, { cacheTtlSec = 30, forceRefresh = false, signal, fetchImpl = fetch, transport = null } = {}) {
   const cacheKey = target.id;
   const ttlMs = Math.max(5, cacheTtlSec) * 1e3;
@@ -39574,20 +39582,34 @@ function resolveWorkspacePath(explicitPath, settings, mcpRoots = []) {
   }
   return null;
 }
+var remoteScanInFlight = /* @__PURE__ */ new Map();
 async function scanWorkspaceById(wsId, settings, { forceRefresh = false, githubOptions = void 0 } = {}) {
   const gh = parseGitHubWorkspace(wsId);
   if (gh) {
     if (!settings.remote?.enableGitHubProjects) {
       throw new Error('Remote GitHub projects are disabled in Settings. Enable "Remote GitHub projects" in the Settings tab to inspect GitHub repositories.');
     }
+    if (!forceRefresh && remoteScanInFlight.has(gh.id)) {
+      return remoteScanInFlight.get(gh.id);
+    }
     if (forceRefresh) clearGitHubCache(gh.id);
-    const io2 = await createGitHubIo(gh, {
-      cacheTtlSec: settings.remote?.cacheTtlSec ?? 30,
-      forceRefresh,
-      ...githubOptions ?? {}
-    });
-    const scan2 = await scanProject(io2);
-    return { scan: scan2, resolvedRef: io2.resolvedRef, kind: "github" };
+    const task = (async () => {
+      const io2 = await createGitHubIo(gh, {
+        cacheTtlSec: settings.remote?.cacheTtlSec ?? 30,
+        forceRefresh,
+        ...githubOptions ?? {}
+      });
+      const scan2 = await scanProject(io2);
+      return { scan: scan2, resolvedRef: io2.resolvedRef, kind: "github" };
+    })();
+    remoteScanInFlight.set(gh.id, task);
+    try {
+      return await task;
+    } finally {
+      if (remoteScanInFlight.get(gh.id) === task) {
+        remoteScanInFlight.delete(gh.id);
+      }
+    }
   }
   const io = createNodeIo(wsId);
   const scan = await scanProject(io);
@@ -39602,6 +39624,7 @@ async function loadBoardSnapshot({
   includePortfolio = true,
   forceDiscover = false,
   forceRefresh = false,
+  deferRemoteScan = false,
   geminiDir = void 0,
   githubOptions = void 0
 } = {}) {
@@ -39618,10 +39641,14 @@ async function loadBoardSnapshot({
   });
   let settings = loadSettings(dataDir);
   const resolvedWs = resolveWorkspacePath(workspacePath, settings, mcpRoots);
+  const resolvedGh = resolvedWs ? parseGitHubWorkspace(resolvedWs) : null;
+  const shouldDeferRemote = Boolean(
+    deferRemoteScan && resolvedGh && settings.remote?.enableGitHubProjects && !forceRefresh && !hasWarmGitHubTree(resolvedGh, settings.remote?.cacheTtlSec ?? 30)
+  );
   let remoteStatus = getCachedGitHubAuthStatus();
   if (!remoteStatus) {
     const hasEnvToken = Boolean((process.env.GITHUB_TOKEN || process.env.GH_TOKEN || "").trim());
-    if (resolvedWs && parseGitHubWorkspace(resolvedWs)) {
+    if (resolvedGh && !shouldDeferRemote) {
       remoteStatus = await detectGitHubAuthStatus({ force: forceRefresh });
     } else {
       void detectGitHubAuthStatus({ force: forceRefresh }).catch(() => null);
@@ -39639,7 +39666,29 @@ async function loadBoardSnapshot({
   }
   let project = null;
   let remoteError = null;
-  if (resolvedWs) {
+  let remoteLoading = false;
+  if (shouldDeferRemote && resolvedGh) {
+    remoteLoading = true;
+    void scanWorkspaceById(resolvedWs, settings, { forceRefresh: false, githubOptions }).catch(() => null);
+    project = {
+      scannedAt: (/* @__PURE__ */ new Date()).toISOString(),
+      workspacePath: resolvedWs,
+      workspaceName: resolvedGh.displayName,
+      workspaceKind: "github",
+      remoteRef: resolvedGh.ref ?? null,
+      remoteWebUrl: resolvedGh.webUrl ?? null,
+      version: "v7",
+      config: { outputFolder: null, activeInitiative: null },
+      programs: [],
+      selectedInitiative: null,
+      summaries: [],
+      initiatives: [],
+      unreadable: [],
+      statusOrder: [],
+      knownStatus: [],
+      buckets: {}
+    };
+  } else if (resolvedWs) {
     try {
       const { scan, resolvedRef, kind } = await scanWorkspaceById(resolvedWs, settings, {
         forceRefresh,
@@ -39726,7 +39775,7 @@ async function loadBoardSnapshot({
     workspacePath: null,
     staleTimeoutSec: settings.live.staleAgentTimeoutSec
   });
-  const portfolio = includePortfolio ? await loadPortfolioSummaries(settings, globalLive, resolvedWs, project) : [];
+  const portfolio = includePortfolio ? await loadPortfolioSummaries(settings, globalLive, resolvedWs, remoteLoading ? null : project) : [];
   return {
     view: view ?? null,
     project,
@@ -39736,6 +39785,7 @@ async function loadBoardSnapshot({
     settings,
     remoteStatus,
     remoteDiscovery,
+    remoteLoading,
     remoteError
   };
 }
@@ -39958,7 +40008,12 @@ function parseCliArgs(argv) {
     geminiDir
   };
 }
+var bundledHtmlCache = /* @__PURE__ */ new Map();
 function readBundledHtml(filename, explicitUiDir) {
+  const cacheKey = `${explicitUiDir ?? ""}::${filename}`;
+  if (bundledHtmlCache.has(cacheKey)) {
+    return bundledHtmlCache.get(cacheKey);
+  }
   const candidates = [
     explicitUiDir ? path7.resolve(explicitUiDir, filename) : null,
     path7.resolve(__dirname, filename),
@@ -39967,7 +40022,9 @@ function readBundledHtml(filename, explicitUiDir) {
   ].filter(Boolean);
   for (const candidate of candidates) {
     if (fs5.existsSync(candidate)) {
-      return fs5.readFileSync(candidate, "utf8");
+      const html = fs5.readFileSync(candidate, "utf8");
+      bundledHtmlCache.set(cacheKey, html);
+      return html;
     }
   }
   throw new Error(`UI bundle "${filename}" not found. Run "npm run build" first.`);
@@ -40036,14 +40093,18 @@ function createBmadServer(options = {}) {
   };
   const server = new McpServer({
     name: "bmad-sprint-board",
-    version: "1.1.3"
+    version: "1.1.4"
   });
   let cachedRoots = [];
+  let clientIsExplicitCli = false;
   async function refreshMcpRoots() {
     try {
       const caps = server.server.getClientCapabilities?.();
       if (!caps?.roots) return cachedRoots;
-      const res = await server.server.listRoots?.();
+      const res = await Promise.race([
+        server.server.listRoots?.(),
+        new Promise((resolve) => setTimeout(() => resolve(null), 150))
+      ]);
       if (Array.isArray(res?.roots)) {
         cachedRoots = res.roots.map((r) => r.uri).filter((u) => typeof u === "string" && u.startsWith("file://")).map((u) => expandUserPath(u));
       }
@@ -40132,10 +40193,12 @@ function createBmadServer(options = {}) {
         view: args.view ?? null,
         mcpRoots: roots,
         includePortfolio: true,
+        deferRemoteScan: !clientIsExplicitCli,
         geminiDir: opts.geminiDir
       });
+      const text = snapshot.remoteLoading ? `Opening BMAD Sprint Board for remote GitHub workspace ${snapshot.project.workspaceName}\u2026` : formatTextReport(snapshot.project, args.initiative ?? null);
       return {
-        content: [{ type: "text", text: formatTextReport(snapshot.project, args.initiative ?? null) }],
+        content: [{ type: "text", text }],
         structuredContent: snapshot
       };
     }
@@ -40631,7 +40694,8 @@ Currently worked on by: ${activeOnNext.map((a) => a.name).join(", ")}` : "") : `
       H(caps) || caps?.extensions?.["com.google.antigravity/ui"] || caps?.experimental?.["io.modelcontextprotocol/ui"]
     );
     const isExplicitCli = typeof clientInfo?.name === "string" && /\b(cli|agy)\b|antigravity-cli/i.test(clientInfo.name);
-    if (!hasUi && isExplicitCli) {
+    clientIsExplicitCli = !hasUi && isExplicitCli;
+    if (clientIsExplicitCli) {
       for (const tool of appOnlyTools) {
         tool?.disable?.();
       }

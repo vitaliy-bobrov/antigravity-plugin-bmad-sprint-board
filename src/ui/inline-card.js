@@ -64,7 +64,17 @@ function render() {
   if (!root) return
 
   if (!data) {
-    root.innerHTML = '<div class="inline-wrap">Loading BMAD summary…</div>'
+    root.innerHTML = `<div class="inline-wrap inline-skeleton" aria-busy="true" aria-label="Loading BMAD summary">
+      <div class="inline-head">
+        <span class="sk-bar sk-title"></span>
+        <span class="sk-chip"></span>
+      </div>
+      <div class="inline-nums">
+        <div class="num-box"><span class="sk-num"></span><span class="sk-bar sk-lbl"></span></div>
+        <div class="num-box"><span class="sk-num"></span><span class="sk-bar sk-lbl"></span></div>
+      </div>
+      <span class="sk-bar sk-track"></span>
+    </div>`
     notifySize()
     return
   }

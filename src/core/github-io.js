@@ -247,6 +247,20 @@ function buildErrorHint(target, auth, err) {
 }
 
 /**
+ * Synchronously check whether a remote GitHub repo's git tree is already warm
+ * in the in-memory cache (so `bmad_open_board` can return instantly without
+ * blocking Antigravity's host UI on GitHub network I/O).
+ */
+export function hasWarmGitHubTree(rawTarget, cacheTtlSec = 30) {
+  const target = typeof rawTarget === 'string' ? parseGitHubWorkspace(rawTarget) : rawTarget
+  if (!target) return false
+  const cached = treeCache.get(target.id)
+  if (!cached) return false
+  const ttlMs = Math.max(5, cacheTtlSec) * 1000
+  return Date.now() - cached.fetchedAt < ttlMs
+}
+
+/**
  * Load and index the repository's Git tree once (cached for `cacheTtlSec`).
  */
 async function loadRepoTree(target, { cacheTtlSec = 30, forceRefresh = false, signal, fetchImpl = fetch, transport = null } = {}) {

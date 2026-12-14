@@ -228,3 +228,46 @@ html, body {
 .gap-row { display: flex; align-items: center; gap: 6px; font-size: var(--font-text-sm-size, 12px); }
 .gap-t { color: var(--ag-text-2); }
 .inline-toast { font-size: 11px; color: var(--ag-ok); font-weight: var(--font-weight-semibold, 600); }
+
+.inline-skeleton[aria-busy="true"] {
+  --sk-tone: color-mix(in oklab, var(--ag-surface) 84%, var(--ag-text));
+  --sk-hi: color-mix(in oklab, var(--ag-surface) 70%, var(--ag-text));
+  pointer-events: none;
+  user-select: none;
+}
+
+.inline-skeleton :is(.sk-bar, .sk-num, .sk-chip) {
+  display: inline-block;
+  background-color: var(--sk-tone);
+  border-radius: 4px;
+}
+
+.inline-skeleton .sk-title { width: 150px; height: 14px; }
+.inline-skeleton .sk-chip { width: 72px; height: 22px; border-radius: var(--ag-radius-sm); }
+.inline-skeleton .sk-num { width: 26px; height: 18px; }
+.inline-skeleton .sk-lbl { width: 74px; height: 11px; }
+.inline-skeleton .sk-track { display: block; width: 100%; height: 6px; border-radius: var(--ag-radius-full); }
+
+@media (prefers-reduced-motion: no-preference) {
+  .inline-skeleton :is(.sk-bar, .sk-num, .sk-chip) {
+    background-image: linear-gradient(110deg, transparent 30%, var(--sk-hi) 50%, transparent 70%);
+    background-size: 200vw 100%;
+    background-attachment: fixed;
+    animation: bmad-inline-sk 1.6s linear infinite;
+  }
+}
+
+@keyframes bmad-inline-sk {
+  from { background-position: 100vw 0; }
+  to { background-position: -100vw 0; }
+}
+
+@media (forced-colors: active) {
+  .inline-skeleton[aria-busy="true"] {
+    --sk-tone: GrayText;
+    --sk-hi: GrayText;
+  }
+  .inline-skeleton :is(.sk-bar, .sk-num, .sk-chip) {
+    forced-color-adjust: none;
+  }
+}

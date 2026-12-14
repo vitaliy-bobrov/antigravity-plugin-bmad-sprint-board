@@ -225,6 +225,7 @@ function computeSnapshotSignature(snap) {
     ],
     portfolio: (snap.portfolio ?? []).map((x) => [x.path, x.version, x.activeAgents, x.selected, x.unfinished, x.contradictions, Boolean(x.remoteStatsDeferred)]),
     remoteDiscovery: [Boolean(snap.remoteDiscovery?.running), snap.remoteDiscovery?.foundCount ?? 0],
+    remoteLoading: Boolean(snap.remoteLoading),
     remoteStatus: snap.remoteStatus?.mode ?? null,
     settings: snap.settings ?? null,
   })
@@ -286,6 +287,11 @@ function applySnapshot(snap) {
   schedulePoll()
   scheduleRemoteFollowUp(snap)
   render()
+  // If bmad_open_board returned immediately with `remoteLoading: true`,
+  // hydrate from the already-in-flight background remote scan right away.
+  if (snap.remoteLoading && !window.__BMAD_DEMO_DATA__) {
+    void pollNow({ quiet: false, includePortfolio: true })
+  }
 }
 
 function schedulePoll() {
@@ -1327,9 +1333,9 @@ function render() {
   const remoteDiscovery = snap?.remoteDiscovery ?? null
   const remoteError = snap?.remoteError ?? null
 
-  const showSkeleton = (state.loading && !snap) || state.switchingWorkspace
+  const showSkeleton = (state.loading && !snap) || Boolean(snap?.remoteLoading) || state.switchingWorkspace
   if (showSkeleton) {
-    setLoadingAnnouncement(state.switchingWorkspace ? 'Switching workspace…' : 'Loading BMAD Sprint Board…')
+    setLoadingAnnouncement(state.switchingWorkspace || snap?.remoteLoading ? 'Loading workspace…' : 'Loading BMAD Sprint Board…')
   } else {
     setLoadingAnnouncement('')
   }
@@ -1388,7 +1394,7 @@ function render() {
   // Non-intrusive background remote discovery pill
   const remoteSyncing = Boolean(remoteDiscovery?.running)
   refs.remoteSyncPill.hidden = !remoteSyncing
-  refs.refreshBtn.classList.toggle('is-spinning', Boolean(state.switchingWorkspace))
+  refs.refreshBtn.classList.toggle('is-spinning', Boolean(state.switchingWorkspace || snap?.remoteLoading))
 
   // Live status pill (updated in place)
   refs.livePill.dataset.active = String(live.activeCount > 0)

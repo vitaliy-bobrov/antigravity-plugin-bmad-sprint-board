@@ -12,6 +12,7 @@ import {
   createNodeIo,
   detectGitHubAuthStatus,
   getCachedGitHubAuthStatus,
+  hasWarmGitHubTree,
   parseGitHubWorkspace,
   scanProject,
   serializeProject,
@@ -290,20 +291,35 @@ export function resolveWorkspacePath(explicitPath, settings, mcpRoots = []) {
   return null
 }
 
+const remoteScanInFlight = new Map()
+
 async function scanWorkspaceById(wsId, settings, { forceRefresh = false, githubOptions = undefined } = {}) {
   const gh = parseGitHubWorkspace(wsId)
   if (gh) {
     if (!settings.remote?.enableGitHubProjects) {
       throw new Error('Remote GitHub projects are disabled in Settings. Enable "Remote GitHub projects" in the Settings tab to inspect GitHub repositories.')
     }
+    if (!forceRefresh && remoteScanInFlight.has(gh.id)) {
+      return remoteScanInFlight.get(gh.id)
+    }
     if (forceRefresh) clearGitHubCache(gh.id)
-    const io = await createGitHubIo(gh, {
-      cacheTtlSec: settings.remote?.cacheTtlSec ?? 30,
-      forceRefresh,
-      ...(githubOptions ?? {}),
-    })
-    const scan = await scanProject(io)
-    return { scan, resolvedRef: io.resolvedRef, kind: 'github' }
+    const task = (async () => {
+      const io = await createGitHubIo(gh, {
+        cacheTtlSec: settings.remote?.cacheTtlSec ?? 30,
+        forceRefresh,
+        ...(githubOptions ?? {}),
+      })
+      const scan = await scanProject(io)
+      return { scan, resolvedRef: io.resolvedRef, kind: 'github' }
+    })()
+    remoteScanInFlight.set(gh.id, task)
+    try {
+      return await task
+    } finally {
+      if (remoteScanInFlight.get(gh.id) === task) {
+        remoteScanInFlight.delete(gh.id)
+      }
+    }
   }
 
   const io = createNodeIo(wsId)
@@ -317,6 +333,10 @@ async function scanWorkspaceById(wsId, settings, { forceRefresh = false, githubO
  *
  * Local discovery runs immediately (< 20ms). Remote GitHub discovery is launched
  * in the background so initial board load is never blocked by GitHub API calls.
+ * When `deferRemoteScan` is true (interactive MCP App launch) and the target
+ * workspace is an uncached remote GitHub repo, this kicks off the remote scan
+ * in the background and returns immediately with `remoteLoading: true` so
+ * Antigravity mounts our skeleton iframe instead of waiting on a host text loader.
  */
 export async function loadBoardSnapshot({
   dataDir,
@@ -327,6 +347,7 @@ export async function loadBoardSnapshot({
   includePortfolio = true,
   forceDiscover = false,
   forceRefresh = false,
+  deferRemoteScan = false,
   geminiDir = undefined,
   githubOptions = undefined,
 } = {}) {
@@ -347,12 +368,20 @@ export async function loadBoardSnapshot({
 
   let settings = loadSettings(dataDir)
   const resolvedWs = resolveWorkspacePath(workspacePath, settings, mcpRoots)
+  const resolvedGh = resolvedWs ? parseGitHubWorkspace(resolvedWs) : null
+  const shouldDeferRemote = Boolean(
+    deferRemoteScan
+    && resolvedGh
+    && settings.remote?.enableGitHubProjects
+    && !forceRefresh
+    && !hasWarmGitHubTree(resolvedGh, settings.remote?.cacheTtlSec ?? 30),
+  )
 
   // Non-blocking remote auth status: use cached status immediately; warm in background if uncached
   let remoteStatus = getCachedGitHubAuthStatus()
   if (!remoteStatus) {
     const hasEnvToken = Boolean((process.env.GITHUB_TOKEN || process.env.GH_TOKEN || '').trim())
-    if (resolvedWs && parseGitHubWorkspace(resolvedWs)) {
+    if (resolvedGh && !shouldDeferRemote) {
       remoteStatus = await detectGitHubAuthStatus({ force: forceRefresh })
     } else {
       void detectGitHubAuthStatus({ force: forceRefresh }).catch(() => null)
@@ -371,8 +400,31 @@ export async function loadBoardSnapshot({
 
   let project = null
   let remoteError = null
+  let remoteLoading = false
 
-  if (resolvedWs) {
+  if (shouldDeferRemote && resolvedGh) {
+    // Warm remote workspace scan asynchronously; return immediately so UI mounts skeleton
+    remoteLoading = true
+    void scanWorkspaceById(resolvedWs, settings, { forceRefresh: false, githubOptions }).catch(() => null)
+    project = {
+      scannedAt: new Date().toISOString(),
+      workspacePath: resolvedWs,
+      workspaceName: resolvedGh.displayName,
+      workspaceKind: 'github',
+      remoteRef: resolvedGh.ref ?? null,
+      remoteWebUrl: resolvedGh.webUrl ?? null,
+      version: 'v7',
+      config: { outputFolder: null, activeInitiative: null },
+      programs: [],
+      selectedInitiative: null,
+      summaries: [],
+      initiatives: [],
+      unreadable: [],
+      statusOrder: [],
+      knownStatus: [],
+      buckets: {},
+    }
+  } else if (resolvedWs) {
     try {
       const { scan, resolvedRef, kind } = await scanWorkspaceById(resolvedWs, settings, {
         forceRefresh,
@@ -471,7 +523,7 @@ export async function loadBoardSnapshot({
   })
 
   const portfolio = includePortfolio
-    ? await loadPortfolioSummaries(settings, globalLive, resolvedWs, project)
+    ? await loadPortfolioSummaries(settings, globalLive, resolvedWs, remoteLoading ? null : project)
     : []
 
   return {
@@ -483,6 +535,7 @@ export async function loadBoardSnapshot({
     settings,
     remoteStatus,
     remoteDiscovery,
+    remoteLoading,
     remoteError,
   }
 }

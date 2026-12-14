@@ -25,6 +25,7 @@ export {
   detectGitHubAuthStatus,
   discoverViewerBmadRepos,
   getCachedGitHubAuthStatus,
+  hasWarmGitHubTree,
   isGitHubWorkspaceId,
   parseGitHubWorkspace,
   probeRemoteBmadQuick,

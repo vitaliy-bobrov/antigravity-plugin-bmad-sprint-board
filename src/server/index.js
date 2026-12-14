@@ -97,7 +97,14 @@ export function parseCliArgs(argv) {
   }
 }
 
+const bundledHtmlCache = new Map()
+
 function readBundledHtml(filename, explicitUiDir) {
+  const cacheKey = `${explicitUiDir ?? ''}::${filename}`
+  if (bundledHtmlCache.has(cacheKey)) {
+    return bundledHtmlCache.get(cacheKey)
+  }
+
   const candidates = [
     explicitUiDir ? path.resolve(explicitUiDir, filename) : null,
     path.resolve(__dirname, filename),
@@ -107,7 +114,9 @@ function readBundledHtml(filename, explicitUiDir) {
 
   for (const candidate of candidates) {
     if (fs.existsSync(candidate)) {
-      return fs.readFileSync(candidate, 'utf8')
+      const html = fs.readFileSync(candidate, 'utf8')
+      bundledHtmlCache.set(cacheKey, html)
+      return html
     }
   }
   throw new Error(`UI bundle "${filename}" not found. Run "npm run build" first.`)
@@ -180,16 +189,20 @@ export function createBmadServer(options = {}) {
 
   const server = new McpServer({
     name: 'bmad-sprint-board',
-    version: '1.1.3',
+    version: '1.1.4',
   })
 
   let cachedRoots = []
+  let clientIsExplicitCli = false
 
   async function refreshMcpRoots() {
     try {
       const caps = server.server.getClientCapabilities?.()
       if (!caps?.roots) return cachedRoots
-      const res = await server.server.listRoots?.()
+      const res = await Promise.race([
+        server.server.listRoots?.(),
+        new Promise((resolve) => setTimeout(() => resolve(null), 150)),
+      ])
       if (Array.isArray(res?.roots)) {
         cachedRoots = res.roots
           .map((r) => r.uri)
@@ -287,10 +300,14 @@ export function createBmadServer(options = {}) {
         view: args.view ?? null,
         mcpRoots: roots,
         includePortfolio: true,
+        deferRemoteScan: !clientIsExplicitCli,
         geminiDir: opts.geminiDir,
       })
+      const text = snapshot.remoteLoading
+        ? `Opening BMAD Sprint Board for remote GitHub workspace ${snapshot.project.workspaceName}…`
+        : formatTextReport(snapshot.project, args.initiative ?? null)
       return {
-        content: [{ type: 'text', text: formatTextReport(snapshot.project, args.initiative ?? null) }],
+        content: [{ type: 'text', text }],
         structuredContent: snapshot,
       }
     },
@@ -826,7 +843,8 @@ export function createBmadServer(options = {}) {
     )
     const isExplicitCli = typeof clientInfo?.name === 'string'
       && /\b(cli|agy)\b|antigravity-cli/i.test(clientInfo.name)
-    if (!hasUi && isExplicitCli) {
+    clientIsExplicitCli = !hasUi && isExplicitCli
+    if (clientIsExplicitCli) {
       for (const tool of appOnlyTools) {
         tool?.disable?.()
       }
