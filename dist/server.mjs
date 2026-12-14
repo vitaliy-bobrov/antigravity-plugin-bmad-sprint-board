@@ -7243,12 +7243,12 @@ var require_dist = __commonJS({
         throw new Error(`Unknown format "${name}"`);
       return f;
     };
-    function addFormats(ajv, list, fs6, exportName) {
+    function addFormats(ajv, list, fs7, exportName) {
       var _a3;
       var _b;
       (_a3 = (_b = ajv.opts.code).formats) !== null && _a3 !== void 0 ? _a3 : _b.formats = (0, codegen_1._)`require("ajv-formats/dist/formats").${exportName}`;
       for (const f of list)
-        ajv.addFormat(f, fs6[f]);
+        ajv.addFormat(f, fs7[f]);
     }
     module.exports = exports = formatsPlugin;
     Object.defineProperty(exports, "__esModule", { value: true });
@@ -7257,7 +7257,7 @@ var require_dist = __commonJS({
 });
 
 // src/server/index.js
-import fs5 from "node:fs";
+import fs6 from "node:fs";
 import path7 from "node:path";
 import { fileURLToPath as fileURLToPath3 } from "node:url";
 
@@ -38512,10 +38512,23 @@ function serializeInitiative(initiative, rootDir = null) {
     }
   };
 }
+function matchInitiativeSlug(initiatives, rawRef) {
+  if (typeof rawRef !== "string") return null;
+  const trimmed = rawRef.trim().replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+  if (!trimmed) return null;
+  const exact = initiatives.find((i) => i.slug === trimmed);
+  if (exact) return exact.slug;
+  const lastSeg = trimmed.split("/").pop() ?? trimmed;
+  const stripped = lastSeg.replace(/^initiative-/, "");
+  const byStripped = initiatives.find((i) => i.slug === stripped);
+  if (byStripped) return byStripped.slug;
+  const byDir = initiatives.find((i) => typeof i.dir === "string" && i.dir.replace(/\\/g, "/").endsWith(trimmed));
+  return byDir ? byDir.slug : null;
+}
 function serializeProject(scanResult, rootDir = null, selectedSlug = null) {
   const initiatives = (scanResult.initiatives ?? []).map((init) => serializeInitiative(init, rootDir));
-  const activeSlug = scanResult.config?.activeInitiative ?? null;
-  const chosenSlug = selectedSlug && initiatives.some((i) => i.slug === selectedSlug) ? selectedSlug : activeSlug && initiatives.some((i) => i.slug === activeSlug) ? activeSlug : initiatives[0]?.slug ?? null;
+  const activeSlug = matchInitiativeSlug(initiatives, scanResult.config?.activeInitiative);
+  const chosenSlug = matchInitiativeSlug(initiatives, selectedSlug) ?? activeSlug ?? (initiatives[0]?.slug ?? null);
   const summaries = initiatives.map((init) => ({
     slug: init.slug,
     title: init.title,
@@ -38874,11 +38887,12 @@ function listKnownWorkspaces(settings) {
 }
 
 // src/server/workspace.js
-import fs4 from "node:fs/promises";
+import fs5 from "node:fs/promises";
 import fsSync from "node:fs";
 import path6 from "node:path";
 
 // src/state/activity.js
+import fs3 from "node:fs";
 import path4 from "node:path";
 var PRUNE_IDLE_AFTER_MS = 30 * 60 * 1e3;
 var ACTIVE_STATUSES = /* @__PURE__ */ new Set(["starting", "thinking", "working"]);
@@ -38899,12 +38913,38 @@ function loadActivity(dataDir) {
 function normalizeSlash(p) {
   return String(p ?? "").replace(/\\/g, "/");
 }
+function normalizeWorkspaceKey(rawPath) {
+  if (typeof rawPath !== "string" || !rawPath.trim()) return null;
+  const gh = parseGitHubWorkspace(rawPath);
+  if (gh) return gh.id.toLowerCase();
+  const expanded = expandUserPath(rawPath);
+  if (!expanded) return null;
+  try {
+    return fs3.realpathSync(expanded);
+  } catch {
+    return expanded;
+  }
+}
+function workspaceMatches(targetKey, item) {
+  if (!targetKey) return true;
+  const keys = [];
+  if (Array.isArray(item?.workspacePaths)) {
+    for (const p of item.workspacePaths) {
+      const k = normalizeWorkspaceKey(p);
+      if (k) keys.push(k);
+    }
+  }
+  const primary = normalizeWorkspaceKey(item?.workspacePath);
+  if (primary) keys.push(primary);
+  if (keys.length === 0) return false;
+  return keys.includes(targetKey);
+}
 function computeLiveOverlay(activityState, initiative, {
   workspacePath = null,
   staleTimeoutSec = 120,
   now = Date.now()
 } = {}) {
-  const normalizedWs = workspacePath ? path4.resolve(workspacePath) : null;
+  const normalizedWs = normalizeWorkspaceKey(workspacePath);
   const staleMs = Math.max(15, Number(staleTimeoutSec) || 120) * 1e3;
   const ticketByRef = /* @__PURE__ */ new Map();
   const ticketByFile = /* @__PURE__ */ new Map();
@@ -38926,7 +38966,7 @@ function computeLiveOverlay(activityState, initiative, {
   const agents = [];
   const activeByTicket = {};
   for (const raw of Object.values(activityState?.agents ?? {})) {
-    if (normalizedWs && raw.workspacePath && path4.resolve(raw.workspacePath) !== normalizedWs) {
+    if (normalizedWs && !workspaceMatches(normalizedWs, raw)) {
       continue;
     }
     const ageMs = Math.max(0, now - (raw.updatedAt || now));
@@ -39013,7 +39053,7 @@ function computeLiveOverlay(activityState, initiative, {
       }
     }
   }
-  const events = (activityState?.events ?? []).filter((e) => !normalizedWs || !e.workspacePath || path4.resolve(e.workspacePath) === normalizedWs).slice(0, 30);
+  const events = (activityState?.events ?? []).filter((e) => !normalizedWs || workspaceMatches(normalizedWs, e)).slice(0, 30);
   const activeCount = agents.filter((a) => a.active).length;
   const parallelCount = agents.filter((a) => a.active && (a.kind === "subagent" || a.kind === "swarm")).length;
   return {
@@ -39029,7 +39069,7 @@ function computeLiveOverlay(activityState, initiative, {
 }
 
 // src/server/discovery.js
-import fs3 from "node:fs";
+import fs4 from "node:fs";
 import os2 from "node:os";
 import path5 from "node:path";
 import { fileURLToPath as fileURLToPath2 } from "node:url";
@@ -39070,7 +39110,7 @@ function tryFileUriToPath(raw) {
 }
 function isExistingDir(dirPath) {
   try {
-    return fs3.statSync(dirPath).isDirectory();
+    return fs4.statSync(dirPath).isDirectory();
   } catch {
     return false;
   }
@@ -39078,19 +39118,19 @@ function isExistingDir(dirPath) {
 function detectBmadQuick(dirPath) {
   try {
     const configPath = path5.join(dirPath, "_bmad", "config.toml");
-    if (fs3.existsSync(configPath) && fs3.statSync(configPath).isFile()) {
-      const text = fs3.readFileSync(configPath, "utf8");
+    if (fs4.existsSync(configPath) && fs4.statSync(configPath).isFile()) {
+      const text = fs4.readFileSync(configPath, "utf8");
       if (/output_folder\s*=/.test(text)) return "v7";
       for (const rel of ["_bmad/custom/config.toml", "_bmad/custom/config.user.toml"]) {
         const p = path5.join(dirPath, rel);
-        if (fs3.existsSync(p) && /output_folder\s*=/.test(fs3.readFileSync(p, "utf8"))) {
+        if (fs4.existsSync(p) && /output_folder\s*=/.test(fs4.readFileSync(p, "utf8"))) {
           return "v7";
         }
       }
       return "v6";
     }
     const v6Sprint = path5.join(dirPath, "_bmad-output", "implementation-artifacts", "sprint-status.yaml");
-    if (fs3.existsSync(v6Sprint)) return "v6";
+    if (fs4.existsSync(v6Sprint)) return "v6";
   } catch {
   }
   return "none";
@@ -39137,11 +39177,11 @@ function discoverFromProjectConfigs(geminiDir, localOut, githubOut) {
   const projectsDir = path5.join(geminiDir, "config", "projects");
   if (!isExistingDir(projectsDir)) return;
   try {
-    const entries = fs3.readdirSync(projectsDir, { withFileTypes: true });
+    const entries = fs4.readdirSync(projectsDir, { withFileTypes: true });
     for (const entry of entries) {
       if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
       try {
-        const parsed = JSON.parse(fs3.readFileSync(path5.join(projectsDir, entry.name), "utf8"));
+        const parsed = JSON.parse(fs4.readFileSync(path5.join(projectsDir, entry.name), "utf8"));
         extractCandidatesFromJson(parsed, localOut, githubOut);
       } catch {
       }
@@ -39152,8 +39192,8 @@ function discoverFromProjectConfigs(geminiDir, localOut, githubOut) {
 function discoverFromCliMetadataCache(geminiDir, localOut, githubOut) {
   const cacheFile = path5.join(geminiDir, "antigravity-cli", "cache", "conversation_metadata.json");
   try {
-    if (!fs3.existsSync(cacheFile)) return;
-    const parsed = JSON.parse(fs3.readFileSync(cacheFile, "utf8"));
+    if (!fs4.existsSync(cacheFile)) return;
+    const parsed = JSON.parse(fs4.readFileSync(cacheFile, "utf8"));
     extractCandidatesFromJson(parsed, localOut, githubOut);
   } catch {
   }
@@ -39176,14 +39216,14 @@ async function discoverFromAppGlobalStorage(appDirs, localOut) {
     if (!isExistingDir(globalStorage)) continue;
     const storageJson = path5.join(globalStorage, "storage.json");
     try {
-      if (fs3.existsSync(storageJson)) {
-        const parsed = JSON.parse(fs3.readFileSync(storageJson, "utf8"));
+      if (fs4.existsSync(storageJson)) {
+        const parsed = JSON.parse(fs4.readFileSync(storageJson, "utf8"));
         extractCandidatesFromJson(parsed, localOut, null);
       }
     } catch {
     }
     const stateDb = path5.join(globalStorage, "state.vscdb");
-    if (fs3.existsSync(stateDb)) {
+    if (fs4.existsSync(stateDb)) {
       try {
         const sqlite = await import("node:sqlite");
         const DatabaseSync = sqlite.DatabaseSync;
@@ -39206,7 +39246,7 @@ async function discoverFromAppGlobalStorage(appDirs, localOut) {
   }
 }
 async function discoverFromConversationDb(dbPath, localOut, githubOut) {
-  if (!fs3.existsSync(dbPath)) return;
+  if (!fs4.existsSync(dbPath)) return;
   try {
     const sqlite = await import("node:sqlite");
     const DatabaseSync = sqlite.DatabaseSync;
@@ -39357,7 +39397,7 @@ function scanDirectoryForBmad(rootDir, { maxDepth = 3, maxResults = 30 } = {}) {
     if (depth >= maxDepth) continue;
     let entries = [];
     try {
-      entries = fs3.readdirSync(dir, { withFileTypes: true });
+      entries = fs4.readdirSync(dir, { withFileTypes: true });
     } catch {
       continue;
     }
@@ -39767,10 +39807,19 @@ async function loadBoardSnapshot({
   }
   const activityState = loadActivity(dataDir);
   const selectedInit = project.initiatives.find((i) => i.slug === project.selectedInitiative) ?? project.initiatives[0] ?? null;
-  const live = computeLiveOverlay(activityState, selectedInit, {
-    workspacePath: project.workspaceKind === "local" ? resolvedWs : null,
+  const live = resolvedWs ? computeLiveOverlay(activityState, selectedInit, {
+    workspacePath: resolvedWs,
     staleTimeoutSec: settings.live.staleAgentTimeoutSec
-  });
+  }) : {
+    now: Date.now(),
+    activeCount: 0,
+    parallelCount: 0,
+    totalTracked: 0,
+    agents: [],
+    activeByTicket: {},
+    warnings: [],
+    events: []
+  };
   const globalLive = computeLiveOverlay(activityState, null, {
     workspacePath: null,
     staleTimeoutSec: settings.live.staleAgentTimeoutSec
@@ -39933,16 +39982,16 @@ async function readSafeFilePreview(workspacePath, relOrAbsPath, { settings = nul
       content: truncated ? buf.subarray(0, MAX_PREVIEW_BYTES).toString("utf8") : rawText
     };
   }
-  const root = await fs4.realpath(expandUserPath(workspacePath));
+  const root = await fs5.realpath(expandUserPath(workspacePath));
   const candidate = path6.isAbsolute(relOrAbsPath) ? path6.resolve(relOrAbsPath) : path6.resolve(root, relOrAbsPath);
-  const resolved = await fs4.realpath(candidate);
+  const resolved = await fs5.realpath(candidate);
   const rel = path6.relative(root, resolved);
   if (rel.startsWith("..") || path6.isAbsolute(rel)) {
     throw new Error("Access denied: file is outside the selected workspace.");
   }
-  const stat = await fs4.stat(resolved);
+  const stat = await fs5.stat(resolved);
   if (!stat.isFile()) throw new Error("Target is not a file.");
-  const fh = await fs4.open(resolved, "r");
+  const fh = await fs5.open(resolved, "r");
   try {
     const buf = Buffer.alloc(Math.min(stat.size, MAX_PREVIEW_BYTES));
     const { bytesRead } = await fh.read(buf, 0, buf.length, 0);
@@ -40021,8 +40070,8 @@ function readBundledHtml(filename, explicitUiDir) {
     path7.resolve(__dirname, "../../dist", filename)
   ].filter(Boolean);
   for (const candidate of candidates) {
-    if (fs5.existsSync(candidate)) {
-      const html = fs5.readFileSync(candidate, "utf8");
+    if (fs6.existsSync(candidate)) {
+      const html = fs6.readFileSync(candidate, "utf8");
       bundledHtmlCache.set(cacheKey, html);
       return html;
     }
@@ -40093,7 +40142,7 @@ function createBmadServer(options = {}) {
   };
   const server = new McpServer({
     name: "bmad-sprint-board",
-    version: "1.1.5"
+    version: "1.1.6"
   });
   let cachedRoots = [];
   let clientIsExplicitCli = false;
@@ -40541,7 +40590,7 @@ Currently worked on by: ${activeOnNext.map((a) => a.name).join(", ")}` : "") : `
           }
           const abs = expandUserPath(args.workspacePath);
           if (!abs) return uiFail("Please enter a workspace folder path or GitHub owner/repo.");
-          if (!fs5.existsSync(abs) || !fs5.statSync(abs).isDirectory()) {
+          if (!fs6.existsSync(abs) || !fs6.statSync(abs).isDirectory()) {
             return uiFail(`Directory not found: ${abs}`);
           }
           recordWorkspace(opts.dataDir, abs, { pin: Boolean(args.pin) });

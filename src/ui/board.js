@@ -131,7 +131,7 @@ const state = {
   error: null,
 }
 
-const app = new App({ name: 'BMAD Sprint Board', version: '1.1.3' })
+const app = new App({ name: 'BMAD Sprint Board', version: '1.1.6' })
 let connectPromise = null
 
 function extractPayload(raw) {
@@ -640,7 +640,7 @@ function renderStatusView(init, live, settings) {
   `
 }
 
-function renderLiveGraphView(init, live) {
+function renderLiveGraphView(init, live, project = null) {
   const svg = renderLiveGraphSvg({
     initiative: init,
     live,
@@ -650,8 +650,12 @@ function renderLiveGraphView(init, live) {
     selectedAgentId: state.selectedAgentId,
   })
 
+  const emptyAgentsText = project?.workspaceKind === 'github'
+    ? 'Live agent telemetry tracks local Antigravity sessions via plugin hooks. No local agent activity is associated with this remote GitHub repository.'
+    : 'No live Antigravity agent sessions detected yet for this workspace. Start a chat, subagent, or <code>/swarm</code> in this project and this graph will light up automatically via plugin hooks.'
+
   const agentsHtml = live.agents.length === 0
-    ? `<div class="field-desc">No live Antigravity agent sessions detected yet for this workspace. Start a chat, subagent, or <code>/swarm</code> in this project and this graph will light up automatically via plugin hooks.</div>`
+    ? `<div class="field-desc">${emptyAgentsText}</div>`
     : live.agents.map((ag) => {
         const isFocused = state.selectedAgentId === ag.id
         return `<div class="agent-row" data-active="${ag.active}" data-status="${esc(ag.status)}" data-focused="${isFocused}">
@@ -1451,7 +1455,7 @@ function render() {
   } else if (state.tab === 'status') {
     bodyHtml = renderStatusView(init, live, settings)
   } else if (state.tab === 'live') {
-    bodyHtml = renderLiveGraphView(init, live)
+    bodyHtml = renderLiveGraphView(init, live, project)
   } else if (state.tab === 'kanban') {
     bodyHtml = renderKanbanView(init, live)
   } else if (state.tab === 'requirements') {

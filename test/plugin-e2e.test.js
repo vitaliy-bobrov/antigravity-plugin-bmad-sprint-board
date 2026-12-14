@@ -891,6 +891,115 @@ test('loadBoardSnapshot with deferRemoteScan returns immediately for cold remote
   assert.equal(treeFetches, 1, 'should deduplicate in-flight GitHub tree fetch between warm scan and follow-up poll')
 })
 
+test('SessionStart hook posts banner for the selected initiative (not alphabetically first) and handles initiative- prefix in active_initiative', async () => {
+  const { handleHookPayload } = await import('../src/hooks/bmad-hook.js')
+  const ws = createTempDir('bmad-multi-init-')
+  const dataDir = createTempDir('bmad-multi-init-data-')
+
+  writeFile(ws, '_bmad/config.toml', '[core]\noutput_folder = "{project-root}/_bmad-output"\n')
+  writeFile(ws, '_bmad/custom/config.user.toml', '[core]\nactive_initiative = "initiative-beta-payments"\n')
+
+  // First alphabetically: alpha-legacy
+  writeFile(ws, '_bmad-output/initiative-alpha-legacy/initiative-alpha-legacy.md', '---\ntype: initiative\ntitle: Alpha Legacy\nstatus: in-progress\n---\n\n## Requirements\n\n- R1 (Product): Legacy req\n')
+  // Second alphabetically: beta-payments (BMAD active with `initiative-` prefix)
+  writeFile(ws, '_bmad-output/initiative-beta-payments/initiative-beta-payments.md', '---\ntype: initiative\ntitle: Beta Payments\nstatus: in-progress\n---\n\n## Requirements\n\n- R1 (Product): Beta req\n')
+  // Third alphabetically: gamma-search (user-selected in board settings)
+  writeFile(ws, '_bmad-output/initiative-gamma-search/initiative-gamma-search.md', '---\ntype: initiative\ntitle: Gamma Search\nstatus: in-progress\n---\n\n## Requirements\n\n- R1 (Product): Gamma req\n')
+
+  updateSettings(dataDir, { hooks: { sessionStartBanner: 'summary' } })
+
+  // 1. Without a local override, SessionStart uses BMAD's active_initiative (`initiative-beta-payments` -> `beta-payments`)
+  const outActive = await handleHookPayload({
+    hookEventName: 'SessionStart',
+    conversationId: 'conv-init-1',
+    workspacePaths: [ws],
+  }, dataDir)
+  assert.match(outActive.injectSteps[0].systemMessage.metadata.user_markdown, /`beta-payments`/)
+
+  // 2. When user selects `gamma-search` in the board, SessionStart MUST report `gamma-search` (not `alpha-legacy` or `beta-payments`)
+  updateSettings(dataDir, {
+    workspaces: {
+      selectedWorkspace: ws,
+      selectedInitiativeByWorkspace: { [ws]: 'gamma-search' },
+    },
+  })
+  const outSelected = await handleHookPayload({
+    hookEventName: 'SessionStart',
+    conversationId: 'conv-init-2',
+    workspacePaths: [ws],
+  }, dataDir)
+  assert.match(outSelected.injectSteps[0].systemMessage.metadata.user_markdown, /`gamma-search`/)
+})
+
+test('live agents and recent actions strictly isolate per selected project (no leaks to other local or remote GitHub projects)', async () => {
+  const { loadBoardSnapshot } = await import('../src/server/workspace.js')
+  const wsA = createSampleBmadWorkspace()
+  const wsB = createSampleBmadWorkspace()
+  const dataDir = createTempDir('bmad-iso-data-')
+  const fakeGemini = createTempDir('bmad-iso-gemini-')
+  const t0 = Date.now()
+
+  // Record active agent in Project A AND a workspace-less chat with no workspacePaths/cwd
+  recordHookEvent(dataDir, {
+    hookEventName: 'PreToolUse',
+    conversationId: 'conv-proj-a',
+    workspacePaths: [wsA],
+    modelName: 'gemini-4-neon',
+    lastUserInput: 'Working on Project A story 1.2',
+    toolCall: { id: 'tA', name: 'edit_file', args: { Path: path.join(wsA, 'src/a.js') } },
+  }, t0)
+
+  recordHookEvent(dataDir, {
+    hookEventName: 'PreToolUse',
+    conversationId: 'conv-no-ws',
+    modelName: 'gemini-4-neon',
+    lastUserInput: 'General chat with no workspace',
+    toolCall: { id: 'tN', name: 'search_web', args: { query: 'hello' } },
+  }, t0 + 100)
+
+  // 1. Selecting Project A shows ONLY Project A's agent and event (not the workspace-less chat)
+  const snapA = await loadBoardSnapshot({ dataDir, workspacePath: wsA, geminiDir: fakeGemini, includePortfolio: false })
+  assert.equal(snapA.live.activeCount, 1)
+  assert.equal(snapA.live.agents.length, 1)
+  assert.equal(snapA.live.agents[0].conversationId, 'conv-proj-a')
+  assert.equal(snapA.live.events.length, 1)
+  assert.equal(snapA.live.events[0].agentId, 'conv-proj-a')
+
+  // 2. Selecting Project B (another local project) MUST show 0 agents and 0 events
+  const snapB = await loadBoardSnapshot({ dataDir, workspacePath: wsB, geminiDir: fakeGemini, includePortfolio: false })
+  assert.equal(snapB.live.activeCount, 0)
+  assert.equal(snapB.live.agents.length, 0)
+  assert.equal(snapB.live.events.length, 0)
+
+  // 3. Selecting a remote GitHub project MUST show 0 local agents and 0 local events
+  const mockFetch = async (url) => {
+    const u = String(url)
+    if (u.endsWith('/repos/acme/remote-iso')) {
+      return { ok: true, status: 200, json: async () => ({ default_branch: 'main' }) }
+    }
+    if (u.includes('/git/trees/main?recursive=1')) {
+      return { ok: true, status: 200, json: async () => ({ tree: [{ path: '_bmad/config.toml', type: 'blob', sha: '1', size: 48 }] }) }
+    }
+    if (u.endsWith('/_bmad/config.toml')) {
+      return { ok: true, status: 200, text: async () => '[core]\noutput_folder = "{project-root}/_bmad-output"\n' }
+    }
+    return { ok: false, status: 404, json: async () => ({}), text: async () => '' }
+  }
+
+  const snapRemote = await loadBoardSnapshot({
+    dataDir,
+    workspacePath: 'github:acme/remote-iso',
+    geminiDir: fakeGemini,
+    includePortfolio: false,
+    githubOptions: { transport: 'public-rest', fetchImpl: mockFetch },
+  })
+  assert.equal(snapRemote.project.workspaceKind, 'github')
+  assert.equal(snapRemote.live.activeCount, 0)
+  assert.equal(snapRemote.live.agents.length, 0)
+  assert.equal(snapRemote.live.events.length, 0)
+})
+
+
 
 
 

@@ -7,8 +7,10 @@
  * agents are working on which tickets, including parallel subagents and swarms.
  */
 
+import fs from 'node:fs'
 import path from 'node:path'
-import { atomicWriteJsonSync, readJsonSafeSync, resolveDataDir } from './settings.js'
+import { parseGitHubWorkspace } from '../core/github-io.js'
+import { atomicWriteJsonSync, expandUserPath, readJsonSafeSync, resolveDataDir } from './settings.js'
 
 const MAX_EVENTS = 80
 const MAX_FILES_PER_AGENT = 12
@@ -40,6 +42,34 @@ function normalizeSlash(p) {
   return String(p ?? '').replace(/\\/g, '/')
 }
 
+function normalizeWorkspaceKey(rawPath) {
+  if (typeof rawPath !== 'string' || !rawPath.trim()) return null
+  const gh = parseGitHubWorkspace(rawPath)
+  if (gh) return gh.id.toLowerCase()
+  const expanded = expandUserPath(rawPath)
+  if (!expanded) return null
+  try {
+    return fs.realpathSync(expanded)
+  } catch {
+    return expanded
+  }
+}
+
+function workspaceMatches(targetKey, item) {
+  if (!targetKey) return true
+  const keys = []
+  if (Array.isArray(item?.workspacePaths)) {
+    for (const p of item.workspacePaths) {
+      const k = normalizeWorkspaceKey(p)
+      if (k) keys.push(k)
+    }
+  }
+  const primary = normalizeWorkspaceKey(item?.workspacePath)
+  if (primary) keys.push(primary)
+  if (keys.length === 0) return false
+  return keys.includes(targetKey)
+}
+
 function toRelativePath(rawPath, workspacePath) {
   if (!rawPath || typeof rawPath !== 'string') return null
   const cleaned = rawPath.trim()
@@ -58,9 +88,18 @@ function toRelativePath(rawPath, workspacePath) {
  * from a hook payload (prompt text or tool call arguments).
  */
 export function extractHintsFromHook(payload) {
-  const workspacePath = Array.isArray(payload.workspacePaths) && payload.workspacePaths[0]
-    ? path.resolve(payload.workspacePaths[0])
-    : (typeof payload.cwd === 'string' && payload.cwd.trim() ? path.resolve(payload.cwd) : null)
+  const workspacePaths = []
+  if (Array.isArray(payload.workspacePaths)) {
+    for (const p of payload.workspacePaths) {
+      const expanded = expandUserPath(p)
+      if (expanded && !workspacePaths.includes(expanded)) workspacePaths.push(expanded)
+    }
+  }
+  if (workspacePaths.length === 0 && typeof payload.cwd === 'string' && payload.cwd.trim()) {
+    const expanded = expandUserPath(payload.cwd)
+    if (expanded) workspacePaths.push(expanded)
+  }
+  const workspacePath = workspacePaths[0] ?? null
 
   const files = []
   const refs = new Set()
@@ -121,6 +160,7 @@ export function extractHintsFromHook(payload) {
 
   return {
     workspacePath,
+    workspacePaths,
     toolName,
     args,
     files: [...new Set(files)],
@@ -177,6 +217,7 @@ export function applyHookEvent(state, payload, now = Date.now()) {
     name: summarizeLabel(conversationId, modelName, payload?.lastUserInput),
     modelName,
     workspacePath: hints.workspacePath,
+    workspacePaths: hints.workspacePaths,
     status: 'starting',
     currentTool: null,
     currentTarget: null,
@@ -194,6 +235,7 @@ export function applyHookEvent(state, payload, now = Date.now()) {
     ...prev,
     modelName: modelName ?? prev.modelName,
     workspacePath: hints.workspacePath ?? prev.workspacePath,
+    workspacePaths: hints.workspacePaths.length > 0 ? hints.workspacePaths : (prev.workspacePaths ?? []),
     lastUserInput: typeof payload?.lastUserInput === 'string' && payload.lastUserInput.trim()
       ? payload.lastUserInput.trim().slice(0, 200)
       : prev.lastUserInput,
@@ -246,6 +288,7 @@ export function applyHookEvent(state, payload, now = Date.now()) {
           name: role,
           modelName: sub.Model && sub.Model !== 'inherit' ? String(sub.Model) : updated.modelName,
           workspacePath: updated.workspacePath,
+          workspacePaths: updated.workspacePaths ?? [],
           status: 'working',
           currentTool: sub.TypeName ? String(sub.TypeName) : 'subagent',
           currentTarget: String(sub.Prompt ?? '').trim().slice(0, 90) || null,
@@ -285,6 +328,7 @@ export function applyHookEvent(state, payload, now = Date.now()) {
             name: workerName,
             modelName: typeof hints.args.model === 'string' && hints.args.model ? hints.args.model : updated.modelName,
             workspacePath: updated.workspacePath,
+            workspacePaths: updated.workspacePaths ?? [],
             status: 'working',
             currentTool: 'swarm',
             currentTarget: (tasks ? String(tasks[i]) : sharedBrief).trim().slice(0, 90) || null,
@@ -349,6 +393,7 @@ export function applyHookEvent(state, payload, now = Date.now()) {
       agentName: updated.name,
       kind: updated.kind,
       workspacePath: updated.workspacePath,
+      workspacePaths: updated.workspacePaths ?? [],
       ticketRefs: updated.ticketRefs,
       ...logEvent,
     })
@@ -375,13 +420,17 @@ export function recordHookEvent(dataDir, payload, now = Date.now()) {
  * Overlay live Antigravity agent state onto a serialized BMAD initiative.
  * Resolves touched files and epic slugs to exact ticket refs, fades stale
  * agents past `staleTimeoutSec`, and flags parallel overlaps or blocked deps.
+ *
+ * When `workspacePath` is provided (local path or `github:owner/repo`), strictly
+ * scopes both agents and recent events to that exact workspace so activity from
+ * unrelated projects or workspace-less chats never leaks across projects.
  */
 export function computeLiveOverlay(activityState, initiative, {
   workspacePath = null,
   staleTimeoutSec = 120,
   now = Date.now(),
 } = {}) {
-  const normalizedWs = workspacePath ? path.resolve(workspacePath) : null
+  const normalizedWs = normalizeWorkspaceKey(workspacePath)
   const staleMs = Math.max(15, Number(staleTimeoutSec) || 120) * 1000
 
   // Build lookup indexes from the BMAD initiative
@@ -408,7 +457,7 @@ export function computeLiveOverlay(activityState, initiative, {
   const activeByTicket = {}
 
   for (const raw of Object.values(activityState?.agents ?? {})) {
-    if (normalizedWs && raw.workspacePath && path.resolve(raw.workspacePath) !== normalizedWs) {
+    if (normalizedWs && !workspaceMatches(normalizedWs, raw)) {
       continue
     }
     const ageMs = Math.max(0, now - (raw.updatedAt || now))
@@ -506,7 +555,7 @@ export function computeLiveOverlay(activityState, initiative, {
   }
 
   const events = (activityState?.events ?? [])
-    .filter((e) => !normalizedWs || !e.workspacePath || path.resolve(e.workspacePath) === normalizedWs)
+    .filter((e) => !normalizedWs || workspaceMatches(normalizedWs, e))
     .slice(0, 30)
 
   const activeCount = agents.filter((a) => a.active).length

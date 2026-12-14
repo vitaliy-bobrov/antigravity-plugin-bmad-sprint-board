@@ -2,6 +2,7 @@
 import { createRequire as __bmadCreateRequire } from "node:module"; const require = __bmadCreateRequire(import.meta.url);
 
 // src/hooks/bmad-hook.js
+import fs3 from "node:fs";
 import path5 from "node:path";
 import { fileURLToPath as fileURLToPath2 } from "node:url";
 
@@ -1459,10 +1460,23 @@ function serializeInitiative(initiative, rootDir = null) {
     }
   };
 }
+function matchInitiativeSlug(initiatives, rawRef) {
+  if (typeof rawRef !== "string") return null;
+  const trimmed = rawRef.trim().replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+  if (!trimmed) return null;
+  const exact = initiatives.find((i) => i.slug === trimmed);
+  if (exact) return exact.slug;
+  const lastSeg = trimmed.split("/").pop() ?? trimmed;
+  const stripped = lastSeg.replace(/^initiative-/, "");
+  const byStripped = initiatives.find((i) => i.slug === stripped);
+  if (byStripped) return byStripped.slug;
+  const byDir = initiatives.find((i) => typeof i.dir === "string" && i.dir.replace(/\\/g, "/").endsWith(trimmed));
+  return byDir ? byDir.slug : null;
+}
 function serializeProject(scanResult, rootDir = null, selectedSlug = null) {
   const initiatives = (scanResult.initiatives ?? []).map((init) => serializeInitiative(init, rootDir));
-  const activeSlug = scanResult.config?.activeInitiative ?? null;
-  const chosenSlug = selectedSlug && initiatives.some((i) => i.slug === selectedSlug) ? selectedSlug : activeSlug && initiatives.some((i) => i.slug === activeSlug) ? activeSlug : initiatives[0]?.slug ?? null;
+  const activeSlug = matchInitiativeSlug(initiatives, scanResult.config?.activeInitiative);
+  const chosenSlug = matchInitiativeSlug(initiatives, selectedSlug) ?? activeSlug ?? (initiatives[0]?.slug ?? null);
   const summaries = initiatives.map((init) => ({
     slug: init.slug,
     title: init.title,
@@ -1754,7 +1768,18 @@ function toRelativePath(rawPath, workspacePath) {
   return normalizeSlash(cleaned);
 }
 function extractHintsFromHook(payload) {
-  const workspacePath = Array.isArray(payload.workspacePaths) && payload.workspacePaths[0] ? path4.resolve(payload.workspacePaths[0]) : typeof payload.cwd === "string" && payload.cwd.trim() ? path4.resolve(payload.cwd) : null;
+  const workspacePaths = [];
+  if (Array.isArray(payload.workspacePaths)) {
+    for (const p of payload.workspacePaths) {
+      const expanded = expandUserPath(p);
+      if (expanded && !workspacePaths.includes(expanded)) workspacePaths.push(expanded);
+    }
+  }
+  if (workspacePaths.length === 0 && typeof payload.cwd === "string" && payload.cwd.trim()) {
+    const expanded = expandUserPath(payload.cwd);
+    if (expanded) workspacePaths.push(expanded);
+  }
+  const workspacePath = workspacePaths[0] ?? null;
   const files = [];
   const refs = /* @__PURE__ */ new Set();
   const epics = /* @__PURE__ */ new Set();
@@ -1798,6 +1823,7 @@ function extractHintsFromHook(payload) {
   const target = files[0] ?? (typeof args.CommandLine === "string" ? args.CommandLine.slice(0, 80) : null) ?? (typeof args.ToolName === "string" ? args.ToolName : null) ?? null;
   return {
     workspacePath,
+    workspacePaths,
     toolName,
     args,
     files: [...new Set(files)],
@@ -1844,6 +1870,7 @@ function applyHookEvent(state, payload, now = Date.now()) {
     name: summarizeLabel(conversationId, modelName, payload?.lastUserInput),
     modelName,
     workspacePath: hints.workspacePath,
+    workspacePaths: hints.workspacePaths,
     status: "starting",
     currentTool: null,
     currentTarget: null,
@@ -1860,6 +1887,7 @@ function applyHookEvent(state, payload, now = Date.now()) {
     ...prev,
     modelName: modelName ?? prev.modelName,
     workspacePath: hints.workspacePath ?? prev.workspacePath,
+    workspacePaths: hints.workspacePaths.length > 0 ? hints.workspacePaths : prev.workspacePaths ?? [],
     lastUserInput: typeof payload?.lastUserInput === "string" && payload.lastUserInput.trim() ? payload.lastUserInput.trim().slice(0, 200) : prev.lastUserInput,
     ticketRefs: mergeUnique(prev.ticketRefs, hints.refs, 12),
     epicSlugs: mergeUnique(prev.epicSlugs, hints.epics, 8),
@@ -1906,6 +1934,7 @@ function applyHookEvent(state, payload, now = Date.now()) {
           name: role,
           modelName: sub.Model && sub.Model !== "inherit" ? String(sub.Model) : updated.modelName,
           workspacePath: updated.workspacePath,
+          workspacePaths: updated.workspacePaths ?? [],
           status: "working",
           currentTool: sub.TypeName ? String(sub.TypeName) : "subagent",
           currentTarget: String(sub.Prompt ?? "").trim().slice(0, 90) || null,
@@ -1944,6 +1973,7 @@ ${tasks[i]}` : sharedBrief;
             name: workerName,
             modelName: typeof hints.args.model === "string" && hints.args.model ? hints.args.model : updated.modelName,
             workspacePath: updated.workspacePath,
+            workspacePaths: updated.workspacePaths ?? [],
             status: "working",
             currentTool: "swarm",
             currentTarget: (tasks ? String(tasks[i]) : sharedBrief).trim().slice(0, 90) || null,
@@ -2003,6 +2033,7 @@ ${tasks[i]}` : sharedBrief;
       agentName: updated.name,
       kind: updated.kind,
       workspacePath: updated.workspacePath,
+      workspacePaths: updated.workspacePaths ?? [],
       ticketRefs: updated.ticketRefs,
       ...logEvent
     });
@@ -2033,10 +2064,28 @@ async function readStdin() {
 }
 function primaryWorkspace(payload) {
   if (Array.isArray(payload.workspacePaths) && payload.workspacePaths.length > 0) {
-    return path5.resolve(payload.workspacePaths[0]);
+    return expandUserPath(payload.workspacePaths[0]) || null;
   }
   if (typeof payload.cwd === "string" && payload.cwd.trim()) {
-    return path5.resolve(payload.cwd);
+    return expandUserPath(payload.cwd) || null;
+  }
+  return null;
+}
+function resolveRememberedInitiative(settings, ws) {
+  if (!ws) return null;
+  const map = settings?.workspaces?.selectedInitiativeByWorkspace;
+  if (!map || typeof map !== "object") return null;
+  if (map[ws]) return map[ws];
+  try {
+    const realWs = fs3.realpathSync(ws);
+    if (map[realWs]) return map[realWs];
+    for (const [key, slug] of Object.entries(map)) {
+      try {
+        if (fs3.realpathSync(key) === realWs) return slug;
+      } catch {
+      }
+    }
+  } catch {
   }
   return null;
 }
@@ -2069,7 +2118,8 @@ async function handleHookPayload(payload, dataDir = resolveDataDir()) {
           recordWorkspace(dataDir, ws, { bmadVersion: scan.version, selectIfEmpty: true });
         }
         if (scan.version === "v7") {
-          project = serializeProject(scan, ws);
+          const rememberedSlug = resolveRememberedInitiative(settings, ws);
+          project = serializeProject(scan, ws, rememberedSlug);
         }
       } catch {
       }
@@ -2104,7 +2154,8 @@ async function handleHookPayload(payload, dataDir = resolveDataDir()) {
         const io = createNodeIo(ws);
         const scan = await scanProject(io);
         if (scan.version === "v7") {
-          const project = serializeProject(scan, ws);
+          const rememberedSlug = resolveRememberedInitiative(settings, ws);
+          const project = serializeProject(scan, ws, rememberedSlug);
           const init = project.initiatives.find((i) => i.slug === project.selectedInitiative) ?? project.initiatives[0];
           const checkSet = new Set(settings.hooks.stopGuardrailChecks);
           const hits = (init?.gaps ?? []).filter((g) => checkSet.has(g.id));

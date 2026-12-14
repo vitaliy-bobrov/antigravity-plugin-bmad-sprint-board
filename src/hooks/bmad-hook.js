@@ -15,10 +15,11 @@
  *   guardrails (guarded by `continuationActive` so it never loops).
  */
 
+import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createNodeIo, scanProject, serializeProject } from '../core/index.js'
-import { loadSettings, recordWorkspace, resolveDataDir } from '../state/settings.js'
+import { expandUserPath, loadSettings, recordWorkspace, resolveDataDir } from '../state/settings.js'
 import { recordHookEvent } from '../state/activity.js'
 
 async function readStdin() {
@@ -33,10 +34,31 @@ async function readStdin() {
 
 function primaryWorkspace(payload) {
   if (Array.isArray(payload.workspacePaths) && payload.workspacePaths.length > 0) {
-    return path.resolve(payload.workspacePaths[0])
+    return expandUserPath(payload.workspacePaths[0]) || null
   }
   if (typeof payload.cwd === 'string' && payload.cwd.trim()) {
-    return path.resolve(payload.cwd)
+    return expandUserPath(payload.cwd) || null
+  }
+  return null
+}
+
+function resolveRememberedInitiative(settings, ws) {
+  if (!ws) return null
+  const map = settings?.workspaces?.selectedInitiativeByWorkspace
+  if (!map || typeof map !== 'object') return null
+  if (map[ws]) return map[ws]
+  try {
+    const realWs = fs.realpathSync(ws)
+    if (map[realWs]) return map[realWs]
+    for (const [key, slug] of Object.entries(map)) {
+      try {
+        if (fs.realpathSync(key) === realWs) return slug
+      } catch {
+        // Ignore stale path
+      }
+    }
+  } catch {
+    // Ignore realpath failure
   }
   return null
 }
@@ -74,7 +96,8 @@ export async function handleHookPayload(payload, dataDir = resolveDataDir()) {
           recordWorkspace(dataDir, ws, { bmadVersion: scan.version, selectIfEmpty: true })
         }
         if (scan.version === 'v7') {
-          project = serializeProject(scan, ws)
+          const rememberedSlug = resolveRememberedInitiative(settings, ws)
+          project = serializeProject(scan, ws, rememberedSlug)
         }
       } catch {
         // Non-BMAD or unreadable folder: stay silent
@@ -117,7 +140,8 @@ export async function handleHookPayload(payload, dataDir = resolveDataDir()) {
         const io = createNodeIo(ws)
         const scan = await scanProject(io)
         if (scan.version === 'v7') {
-          const project = serializeProject(scan, ws)
+          const rememberedSlug = resolveRememberedInitiative(settings, ws)
+          const project = serializeProject(scan, ws, rememberedSlug)
           const init = project.initiatives.find((i) => i.slug === project.selectedInitiative) ?? project.initiatives[0]
           const checkSet = new Set(settings.hooks.stopGuardrailChecks)
           const hits = (init?.gaps ?? []).filter((g) => checkSet.has(g.id))

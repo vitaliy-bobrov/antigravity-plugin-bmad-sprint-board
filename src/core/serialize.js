@@ -281,6 +281,22 @@ export function serializeInitiative(initiative, rootDir = null) {
   }
 }
 
+function matchInitiativeSlug(initiatives, rawRef) {
+  if (typeof rawRef !== 'string') return null
+  const trimmed = rawRef.trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')
+  if (!trimmed) return null
+  const exact = initiatives.find((i) => i.slug === trimmed)
+  if (exact) return exact.slug
+
+  const lastSeg = trimmed.split('/').pop() ?? trimmed
+  const stripped = lastSeg.replace(/^initiative-/, '')
+  const byStripped = initiatives.find((i) => i.slug === stripped)
+  if (byStripped) return byStripped.slug
+
+  const byDir = initiatives.find((i) => typeof i.dir === 'string' && i.dir.replace(/\\/g, '/').endsWith(trimmed))
+  return byDir ? byDir.slug : null
+}
+
 /**
  * Serialize a full scanned BMAD project into a JSON-safe payload.
  */
@@ -288,12 +304,10 @@ export function serializeProject(scanResult, rootDir = null, selectedSlug = null
   const initiatives = (scanResult.initiatives ?? []).map((init) =>
     serializeInitiative(init, rootDir))
 
-  const activeSlug = scanResult.config?.activeInitiative ?? null
-  const chosenSlug = (selectedSlug && initiatives.some((i) => i.slug === selectedSlug))
-    ? selectedSlug
-    : (activeSlug && initiatives.some((i) => i.slug === activeSlug))
-      ? activeSlug
-      : (initiatives[0]?.slug ?? null)
+  const activeSlug = matchInitiativeSlug(initiatives, scanResult.config?.activeInitiative)
+  const chosenSlug = matchInitiativeSlug(initiatives, selectedSlug)
+    ?? activeSlug
+    ?? (initiatives[0]?.slug ?? null)
 
   const summaries = initiatives.map((init) => ({
     slug: init.slug,

@@ -512,10 +512,21 @@ export async function loadBoardSnapshot({
     ?? project.initiatives[0]
     ?? null
 
-  const live = computeLiveOverlay(activityState, selectedInit, {
-    workspacePath: project.workspaceKind === 'local' ? resolvedWs : null,
-    staleTimeoutSec: settings.live.staleAgentTimeoutSec,
-  })
+  const live = resolvedWs
+    ? computeLiveOverlay(activityState, selectedInit, {
+        workspacePath: resolvedWs,
+        staleTimeoutSec: settings.live.staleAgentTimeoutSec,
+      })
+    : {
+        now: Date.now(),
+        activeCount: 0,
+        parallelCount: 0,
+        totalTracked: 0,
+        agents: [],
+        activeByTicket: {},
+        warnings: [],
+        events: [],
+      }
 
   const globalLive = computeLiveOverlay(activityState, null, {
     workspacePath: null,
