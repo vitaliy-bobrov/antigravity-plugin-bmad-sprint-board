@@ -2,7 +2,7 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "bmad-sprint-board",
   "displayName": "BMAD Sprint Board",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "Track BMAD v7+ projects in Antigravity with interactive side-panel, full-page portfolio, and inline MCP App views, a real-time parallel agent execution graph, all 13 deterministic store health checks, and configurable lifecycle hooks.",
   "logo": "assets/logo.svg",
   "category": "Developer Tools",

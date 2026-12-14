@@ -88,6 +88,7 @@ const state = {
   graphZoom: 1,
   livePaused: false,
   selectedTicket: null,
+  selectedAgentId: null,
   filePreview: null,
   toast: null,
   toastTimer: null,
@@ -543,11 +544,14 @@ function renderLiveGraphView(init, live) {
     filter: state.graphFilter,
     zoom: state.graphZoom,
     selectedTicketRef: state.selectedTicket?.ref ?? null,
+    selectedAgentId: state.selectedAgentId,
   })
 
   const agentsHtml = live.agents.length === 0
     ? `<div class="field-desc">No live Antigravity agent sessions detected yet for this workspace. Start a chat, subagent, or <code>/swarm</code> in this project and this graph will light up automatically via plugin hooks.</div>`
-    : live.agents.map((ag) => `<div class="agent-row" data-active="${ag.active}" data-status="${esc(ag.status)}">
+    : live.agents.map((ag) => {
+        const isFocused = state.selectedAgentId === ag.id
+        return `<div class="agent-row" data-active="${ag.active}" data-status="${esc(ag.status)}" style="${isFocused ? 'border-color:var(--bmad-brand);box-shadow:0 0 0 1px color-mix(in srgb, var(--bmad-brand) 35%, transparent)' : ''}">
         <div class="ticket-top">
           <span class="tag" data-tone="${ag.status === 'error' ? 'error' : ag.active ? 'success' : 'neutral'}">${ag.active ? '● ' : ''}${esc(ag.status)}</span>
           <span class="tag" data-tone="${ag.kind === 'swarm' ? 'purple' : ag.kind === 'subagent' ? 'info' : 'neutral'}">${esc(ag.kind)}</span>
@@ -555,12 +559,13 @@ function renderLiveGraphView(init, live) {
           <span class="field-desc">${relativeAge(ag.ageSec)}</span>
         </div>
         ${ag.currentTool ? `<div class="field-desc">Tool: <code>${esc(ag.currentTool)}</code> ${esc(ag.currentTarget ?? '')}</div>` : ''}
-        ${ag.ticketRefs.length > 0 ? `<div class="ticket-top" style="margin-top:2px">
-          <span class="field-desc">Tickets:</span>
-          ${ag.ticketRefs.map((ref) => `<button type="button" class="btn btn-sm" data-open-ticket="${esc(ref)}">${esc(ref)}</button>`).join('')}
-        </div>` : ''}
+        <div class="ticket-top" style="margin-top:2px">
+          ${ag.ticketRefs.length > 0 ? `<span class="field-desc">Tickets:</span>${ag.ticketRefs.map((ref) => `<button type="button" class="btn btn-sm" data-open-ticket="${esc(ref)}">${esc(ref)}</button>`).join('')}` : ''}
+          ${ag.ticketRefs.length > 0 ? `<button type="button" class="btn btn-sm ${isFocused ? 'btn-primary' : 'btn-ghost'}" data-focus-agent="${esc(ag.id)}" style="margin-left:auto">${isFocused ? 'Focused' : 'Highlight'}</button>` : ''}
+        </div>
         ${ag.lastError ? `<div class="field-desc" style="color:var(--bmad-error)">${esc(ag.lastError)}</div>` : ''}
-      </div>`).join('')
+      </div>`
+      }).join('')
 
   const feedHtml = live.events.slice(0, 12).map((ev) => `<div class="field-desc" style="padding:3px 0;border-bottom:1px solid color-mix(in srgb, var(--bmad-border) 45%, transparent)">
     <strong>${esc(ev.agentName)}</strong> · ${esc(ev.event)}${ev.tool ? ` <code>${esc(ev.tool)}</code>` : ''}${ev.target ? ` — ${esc(String(ev.target).slice(0, 48))}` : ''}
@@ -575,6 +580,7 @@ function renderLiveGraphView(init, live) {
     <div class="graph-toolbar">
       <div class="split-actions">
         ${['all', 'open', 'active'].map((f) => `<button type="button" class="btn btn-sm ${state.graphFilter === f ? 'btn-primary' : ''}" data-graph-filter="${f}">${f === 'all' ? 'All Tickets' : f === 'open' ? 'Open Only' : 'Active & Neighbors'}</button>`).join('')}
+        ${state.selectedAgentId ? `<button type="button" class="btn btn-sm" data-clear-agent-focus="1">Clear focus ✕</button>` : ''}
       </div>
       <div class="split-actions">
         <button type="button" class="btn btn-sm" data-graph-zoom="-0.15" aria-label="Zoom out">−</button>
@@ -586,8 +592,19 @@ function renderLiveGraphView(init, live) {
     </div>
 
     <div class="graph-layout">
-      <div class="graph-stage" tabindex="0" aria-label="Interactive ticket and live agent execution graph">
-        ${svg}
+      <div style="display:flex;flex-direction:column;gap:8px;min-width:0">
+        <div class="graph-stage" tabindex="0" aria-label="Interactive ticket and live agent execution graph">
+          ${svg}
+        </div>
+        <div class="graph-legend" aria-label="Graph legend">
+          <span class="graph-legend-item"><span class="graph-legend-dot" style="background:var(--bmad-success)"></span>Done / Active</span>
+          <span class="graph-legend-item"><span class="graph-legend-dot" style="background:var(--bmad-info)"></span>In progress</span>
+          <span class="graph-legend-item"><span class="graph-legend-dot" style="background:var(--bmad-purple)"></span>Review</span>
+          <span class="graph-legend-item"><span class="graph-legend-dot" style="background:var(--bmad-error)"></span>Blocked / Overlap</span>
+          <span class="graph-legend-item"><span class="graph-legend-dot" style="background:var(--bmad-muted)"></span>Backlog</span>
+          <span class="graph-legend-item">→ Dependency (<code>after</code>)</span>
+          <span class="graph-legend-item">┄ Active agent flow</span>
+        </div>
       </div>
       <div style="display:flex;flex-direction:column;gap:10px;min-width:0">
         <div class="card">
@@ -1158,7 +1175,7 @@ async function handleDiscoverProjects() {
 
 // Delegated click handling
 document.addEventListener('click', (event) => {
-  const target = event.target.closest('button, g[data-ticket-ref], [data-close-drawer]')
+  const target = event.target.closest('button, g[data-ticket-ref], g[data-agent-id], [data-close-drawer]')
   if (!target) return
 
   if (target.dataset.closeDrawer && (event.target === target || target.tagName === 'BUTTON')) {
@@ -1194,6 +1211,19 @@ document.addEventListener('click', (event) => {
 
   if (target.dataset.askMode && target.dataset.prompt) {
     void sendPrompt(target.dataset.prompt, target.dataset.askMode)
+    return
+  }
+
+  if (target.dataset.agentId || target.dataset.focusAgent) {
+    const id = target.dataset.agentId ?? target.dataset.focusAgent
+    state.selectedAgentId = state.selectedAgentId === id ? null : id
+    render()
+    return
+  }
+
+  if (target.dataset.clearAgentFocus) {
+    state.selectedAgentId = null
+    render()
     return
   }
 

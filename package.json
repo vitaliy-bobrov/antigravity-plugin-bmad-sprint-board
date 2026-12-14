@@ -1,6 +1,6 @@
 {
   "name": "antigravity-plugin-bmad-sprint-board",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "type": "module",
   "description": "Antigravity plugin for tracking BMAD v7+ projects with MCP Apps (side panel, full-page portfolio, inline cards), live parallel agent execution graph, skills, and configurable lifecycle hooks.",
   "license": "MIT",

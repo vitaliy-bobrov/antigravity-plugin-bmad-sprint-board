@@ -634,15 +634,53 @@ html, body {
   position: relative;
   border: 1px solid var(--bmad-border);
   border-radius: var(--bmad-radius);
-  background: var(--bmad-surface);
+  background-color: var(--bmad-bg);
+  background-image: radial-gradient(color-mix(in srgb, var(--bmad-border) 75%, transparent) 1px, transparent 1px);
+  background-size: 20px 20px;
   overflow: auto;
-  min-height: 300px;
-  max-height: 620px;
+  min-height: 320px;
+  max-height: 680px;
 }
 
 .graph-svg {
   display: block;
   user-select: none;
+}
+
+.graph-ticket-node .ticket-bg,
+.graph-agent-node .agent-bg {
+  transition: stroke 120ms ease, filter 120ms ease;
+}
+
+.graph-ticket-node:hover .ticket-bg,
+.graph-agent-node:hover .agent-bg {
+  stroke: var(--bmad-brand);
+}
+
+.graph-legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  padding: 6px 10px;
+  border: 1px solid var(--bmad-border);
+  border-radius: var(--bmad-radius);
+  background: var(--bmad-surface);
+  font-size: 11px;
+  color: var(--bmad-muted);
+}
+
+.graph-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.graph-legend-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex-shrink: 0;
 }
 
 .graph-edge-live {
