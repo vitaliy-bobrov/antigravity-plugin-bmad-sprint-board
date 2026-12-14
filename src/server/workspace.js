@@ -73,6 +73,7 @@ export async function syncDiscoveredWorkspaces(dataDir, {
   const found = await discoverAntigravityWorkspaces({
     geminiDir,
     includeGitHub,
+    force,
     githubProbeOptions,
   })
 

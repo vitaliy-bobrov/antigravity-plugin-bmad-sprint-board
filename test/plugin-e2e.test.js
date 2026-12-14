@@ -413,7 +413,7 @@ test('plugin manifests, hooks.json, skills, and dist/ bundles are valid and in s
   assert.equal(hooksCfg['bmad-sprint-board'].PreToolUse[0].matcher, '*')
   assert.ok(Array.isArray(hooksCfg['bmad-sprint-board'].Stop))
 
-  for (const skill of ['bmad-status', 'bmad-next', 'bmad-triage']) {
+  for (const skill of ['bmad-board', 'bmad-status', 'bmad-next', 'bmad-triage']) {
     const p = path.join(ROOT, 'skills', skill, 'SKILL.md')
     assert.ok(fs.existsSync(p), `missing skill ${skill}`)
     const txt = fs.readFileSync(p, 'utf8')
@@ -689,6 +689,67 @@ test('remote GitHub IO adapter scans BMAD v7 via REST fallback (no gh), discover
   assert.equal(found[0].path, 'github:acme/cloud-bmad')
   assert.equal(found[0].bmadVersion, 'v7')
 })
+
+test('discoverAntigravityWorkspaces merges single-query GitHub GraphQL viewer BMAD v7 repos', async () => {
+  const fakeGemini = createTempDir('bmad-graphql-discover-')
+  const prevTok = process.env.GITHUB_TOKEN
+  process.env.GITHUB_TOKEN = 'test-token-placeholder'
+
+  const mockGraphqlFetch = async (url, init) => {
+    assert.equal(url, 'https://api.github.com/graphql')
+    assert.equal(init.method, 'POST')
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        data: {
+          viewer: {
+            repositories: {
+              nodes: [
+                {
+                  nameWithOwner: 'vitaliy-bobrov/remote-agent-app',
+                  isArchived: false,
+                  defaultBranchRef: { name: 'main' },
+                  bmadConfig: { text: '[core]\noutput_folder = "{project-root}/_bmad-output"\n' },
+                },
+                {
+                  nameWithOwner: 'vitaliy-bobrov/archived-bmad',
+                  isArchived: true,
+                  defaultBranchRef: { name: 'main' },
+                  bmadConfig: { text: '[core]\noutput_folder = "{project-root}/_bmad-output"\n' },
+                },
+                {
+                  nameWithOwner: 'vitaliy-bobrov/plain-repo',
+                  isArchived: false,
+                  defaultBranchRef: { name: 'main' },
+                  bmadConfig: null,
+                },
+              ],
+            },
+          },
+        },
+      }),
+    }
+  }
+
+  try {
+    const found = await discoverAntigravityWorkspaces({
+      geminiDir: fakeGemini,
+      includeGitHub: true,
+      discoverViewer: true,
+      force: true,
+      githubProbeOptions: { transport: 'env-token', fetchImpl: mockGraphqlFetch },
+    })
+    assert.equal(found.length, 1)
+    assert.equal(found[0].path, 'github:vitaliy-bobrov/remote-agent-app')
+    assert.equal(found[0].kind, 'github')
+    assert.equal(found[0].bmadVersion, 'v7')
+  } finally {
+    if (prevTok === undefined) delete process.env.GITHUB_TOKEN
+    else process.env.GITHUB_TOKEN = prevTok
+  }
+})
+
 
 
 

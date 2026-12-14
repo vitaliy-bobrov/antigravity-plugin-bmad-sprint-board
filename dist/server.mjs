@@ -38038,10 +38038,103 @@ async function loadRepoTree(target, { cacheTtlSec = 30, forceRefresh = false, si
     throw new Error(buildErrorHint(target, auth, err));
   }
 }
+var VIEWER_BMAD_QUERY = `
+query {
+  viewer {
+    repositories(first: 40, orderBy: { field: PUSHED_AT, direction: DESC }, affiliations: [OWNER, COLLABORATOR, ORGANIZATION_MEMBER]) {
+      nodes {
+        nameWithOwner
+        isArchived
+        defaultBranchRef { name }
+        bmadConfig: object(expression: "HEAD:_bmad/config.toml") {
+          ... on Blob { text }
+        }
+        bmadCustom: object(expression: "HEAD:_bmad/custom/config.toml") {
+          ... on Blob { text }
+        }
+        bmadUser: object(expression: "HEAD:_bmad/custom/config.user.toml") {
+          ... on Blob { text }
+        }
+      }
+    }
+  }
+}
+`.trim();
+var viewerDiscoveryCache = null;
+var viewerDiscoveryAt = 0;
+var VIEWER_DISCOVERY_TTL_MS = 3e5;
+async function requestGitHubGraphql(query, { signal, transport = null, fetchImpl = fetch } = {}) {
+  const auth = transport ? { mode: transport } : await detectGitHubAuthStatus();
+  if (auth.mode === "gh-cli") {
+    const { stdout } = await execFileAsync(
+      "gh",
+      ["api", "graphql", "-f", `query=${query}`],
+      { maxBuffer: 8 * 1024 * 1024, timeout: 15e3, signal }
+    );
+    return JSON.parse(stdout);
+  }
+  const token = getEnvToken();
+  if (!token) return null;
+  const res = await fetchImpl("https://api.github.com/graphql", {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${token}`,
+      "Content-Type": "application/json",
+      "User-Agent": "antigravity-plugin-bmad-sprint-board"
+    },
+    body: JSON.stringify({ query }),
+    signal
+  });
+  if (!res.ok) return null;
+  return res.json();
+}
+async function discoverViewerBmadRepos({ force = false, signal, fetchImpl = fetch, transport = null } = {}) {
+  const now = Date.now();
+  if (!force && viewerDiscoveryCache && now - viewerDiscoveryAt < VIEWER_DISCOVERY_TTL_MS) {
+    return viewerDiscoveryCache;
+  }
+  try {
+    const auth = transport ? { mode: transport, canAccessPrivate: transport !== "public-rest" } : await detectGitHubAuthStatus({ force });
+    if (!auth.canAccessPrivate) {
+      return [];
+    }
+    const resp = await requestGitHubGraphql(VIEWER_BMAD_QUERY, { signal, transport: auth.mode, fetchImpl });
+    const nodes = resp?.data?.viewer?.repositories?.nodes;
+    if (!Array.isArray(nodes)) return [];
+    const found = [];
+    for (const node2 of nodes) {
+      if (!node2 || node2.isArchived || !node2.nameWithOwner) continue;
+      const cfg = node2.bmadConfig?.text ?? "";
+      const custom2 = node2.bmadCustom?.text ?? "";
+      const user = node2.bmadUser?.text ?? "";
+      if (!cfg && !custom2 && !user) continue;
+      const hasOutputFolder = /output_folder\s*=/.test(cfg) || /output_folder\s*=/.test(custom2) || /output_folder\s*=/.test(user);
+      const bmadVersion = hasOutputFolder ? "v7" : cfg ? "v6" : "none";
+      if (bmadVersion === "none") continue;
+      const parsed = parseGitHubWorkspace(node2.nameWithOwner);
+      if (!parsed) continue;
+      found.push({
+        path: parsed.id,
+        name: parsed.displayName,
+        kind: "github",
+        bmadVersion,
+        defaultBranch: node2.defaultBranchRef?.name ?? null,
+        source: "github-viewer"
+      });
+    }
+    viewerDiscoveryCache = found;
+    viewerDiscoveryAt = now;
+    return found;
+  } catch {
+    return [];
+  }
+}
 function clearGitHubCache(workspaceId = null) {
   if (!workspaceId) {
     treeCache.clear();
     blobCache.clear();
+    viewerDiscoveryCache = null;
+    viewerDiscoveryAt = 0;
     return;
   }
   treeCache.delete(workspaceId);
@@ -39094,19 +39187,26 @@ async function discoverFromConversationDb(dbPath, localOut, githubOut) {
     if (!DatabaseSync) return;
     const db = new DatabaseSync(dbPath, { readOnly: true });
     try {
-      const rows = db.prepare(
-        "SELECT workspace_uris FROM conversation_summaries WHERE workspace_uris IS NOT NULL ORDER BY rowid DESC LIMIT 200"
-      ).all();
-      for (const row of rows) {
-        const raw = row?.workspace_uris;
-        if (typeof raw !== "string" || !raw.trim()) continue;
-        try {
-          const parsed = JSON.parse(raw);
-          extractCandidatesFromJson(parsed, localOut, githubOut);
-        } catch {
-          const single = tryFileUriToPath(raw);
-          if (single && isExistingDir(single)) localOut.add(single);
-          else if (githubOut) maybeCollectGitHubCandidate(raw, githubOut, "workspace_uris");
+      const tables = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map((r) => r?.name).filter((n) => typeof n === "string" && /^[A-Za-z0-9_]+$/.test(n));
+      for (const table of tables) {
+        if (!/conversation|project|workspace|resource/i.test(table)) continue;
+        const cols = db.prepare(`PRAGMA table_info("${table}")`).all().map((c) => c?.name).filter((n) => typeof n === "string" && /workspace|uri|repo|github|project|resource|meta|path|url/i.test(n));
+        if (cols.length === 0) continue;
+        const colSql = cols.map((c) => `"${c}"`).join(", ");
+        const rows = db.prepare(`SELECT ${colSql} FROM "${table}" ORDER BY rowid DESC LIMIT 200`).all();
+        for (const row of rows) {
+          for (const col of cols) {
+            const raw = row?.[col];
+            if (typeof raw !== "string" || !raw.trim()) continue;
+            try {
+              const parsed = JSON.parse(raw);
+              extractCandidatesFromJson(parsed, localOut, githubOut, 0, col);
+            } catch {
+              const single = tryFileUriToPath(raw);
+              if (single && isExistingDir(single)) localOut.add(single);
+              else if (githubOut) maybeCollectGitHubCandidate(raw, githubOut, col);
+            }
+          }
         }
       }
     } finally {
@@ -39119,6 +39219,7 @@ async function discoverAntigravityWorkspaces(options = {}) {
   const geminiDir = options.geminiDir ? path5.resolve(options.geminiDir) : path5.join(os2.homedir(), ".gemini");
   const appDirs = Array.isArray(options.appSupportDirs) ? options.appSupportDirs : options.geminiDir ? [] : defaultAppSupportDirs();
   const includeGitHub = options.includeGitHub !== false;
+  const discoverViewer = typeof options.discoverViewer === "boolean" ? options.discoverViewer : includeGitHub && !options.geminiDir;
   const localCandidates = /* @__PURE__ */ new Set();
   const githubCandidates = /* @__PURE__ */ new Map();
   discoverFromProjectConfigs(geminiDir, localCandidates, includeGitHub ? githubCandidates : null);
@@ -39135,9 +39236,11 @@ async function discoverAntigravityWorkspaces(options = {}) {
   );
   await discoverFromAppGlobalStorage(appDirs, localCandidates);
   const found = [];
+  const seenIds = /* @__PURE__ */ new Set();
   for (const dirPath of localCandidates) {
     const bmadVersion = detectBmadQuick(dirPath);
     if (bmadVersion !== "none") {
+      seenIds.add(dirPath);
       found.push({
         path: dirPath,
         name: path5.basename(dirPath),
@@ -39147,21 +39250,35 @@ async function discoverAntigravityWorkspaces(options = {}) {
       });
     }
   }
-  if (includeGitHub && githubCandidates.size > 0) {
-    const remoteTargets = [...githubCandidates.values()].slice(0, 12);
-    const probed = await mapLimit(remoteTargets, 4, async (target) => {
-      const bmadVersion = await probeRemoteBmadQuick(target, options.githubProbeOptions);
-      return { target, bmadVersion };
+  if (discoverViewer) {
+    const viewerRepos = await discoverViewerBmadRepos({
+      force: Boolean(options.force),
+      ...options.githubProbeOptions ?? {}
     });
-    for (const { target, bmadVersion } of probed) {
-      if (bmadVersion !== "none") {
-        found.push({
-          path: target.id,
-          name: target.displayName,
-          kind: "github",
-          bmadVersion,
-          source: "antigravity-github"
-        });
+    for (const item of viewerRepos) {
+      if (seenIds.has(item.path)) continue;
+      seenIds.add(item.path);
+      found.push(item);
+    }
+  }
+  if (includeGitHub && githubCandidates.size > 0) {
+    const remoteTargets = [...githubCandidates.values()].filter((t) => !seenIds.has(t.id)).slice(0, 12);
+    if (remoteTargets.length > 0) {
+      const probed = await mapLimit(remoteTargets, 4, async (target) => {
+        const bmadVersion = await probeRemoteBmadQuick(target, options.githubProbeOptions);
+        return { target, bmadVersion };
+      });
+      for (const { target, bmadVersion } of probed) {
+        if (bmadVersion !== "none" && !seenIds.has(target.id)) {
+          seenIds.add(target.id);
+          found.push({
+            path: target.id,
+            name: target.displayName,
+            kind: "github",
+            bmadVersion,
+            source: "antigravity-github"
+          });
+        }
       }
     }
   }
@@ -39249,6 +39366,7 @@ async function syncDiscoveredWorkspaces(dataDir, {
   const found = await discoverAntigravityWorkspaces({
     geminiDir,
     includeGitHub,
+    force,
     githubProbeOptions
   });
   const extraCandidates = [...mcpRoots ?? []];

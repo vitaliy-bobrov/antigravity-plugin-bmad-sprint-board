@@ -23,6 +23,7 @@ export {
   clearGitHubCache,
   createGitHubIo,
   detectGitHubAuthStatus,
+  discoverViewerBmadRepos,
   isGitHubWorkspaceId,
   parseGitHubWorkspace,
   probeRemoteBmadQuick,

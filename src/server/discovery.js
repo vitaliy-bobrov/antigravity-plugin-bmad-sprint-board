@@ -19,7 +19,11 @@ import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { mapLimit } from '../core/scan.js'
-import { parseGitHubWorkspace, probeRemoteBmadQuick } from '../core/github-io.js'
+import {
+  discoverViewerBmadRepos,
+  parseGitHubWorkspace,
+  probeRemoteBmadQuick,
+} from '../core/github-io.js'
 
 const SKIP_DIRS = new Set([
   'node_modules',
@@ -234,19 +238,32 @@ async function discoverFromConversationDb(dbPath, localOut, githubOut) {
     if (!DatabaseSync) return
     const db = new DatabaseSync(dbPath, { readOnly: true })
     try {
-      const rows = db.prepare(
-        'SELECT workspace_uris FROM conversation_summaries WHERE workspace_uris IS NOT NULL ORDER BY rowid DESC LIMIT 200',
-      ).all()
-      for (const row of rows) {
-        const raw = row?.workspace_uris
-        if (typeof raw !== 'string' || !raw.trim()) continue
-        try {
-          const parsed = JSON.parse(raw)
-          extractCandidatesFromJson(parsed, localOut, githubOut)
-        } catch {
-          const single = tryFileUriToPath(raw)
-          if (single && isExistingDir(single)) localOut.add(single)
-          else if (githubOut) maybeCollectGitHubCandidate(raw, githubOut, 'workspace_uris')
+      const tables = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all()
+        .map((r) => r?.name)
+        .filter((n) => typeof n === 'string' && /^[A-Za-z0-9_]+$/.test(n))
+
+      for (const table of tables) {
+        if (!/conversation|project|workspace|resource/i.test(table)) continue
+        const cols = db.prepare(`PRAGMA table_info("${table}")`).all()
+          .map((c) => c?.name)
+          .filter((n) => typeof n === 'string' && /workspace|uri|repo|github|project|resource|meta|path|url/i.test(n))
+        if (cols.length === 0) continue
+
+        const colSql = cols.map((c) => `"${c}"`).join(', ')
+        const rows = db.prepare(`SELECT ${colSql} FROM "${table}" ORDER BY rowid DESC LIMIT 200`).all()
+        for (const row of rows) {
+          for (const col of cols) {
+            const raw = row?.[col]
+            if (typeof raw !== 'string' || !raw.trim()) continue
+            try {
+              const parsed = JSON.parse(raw)
+              extractCandidatesFromJson(parsed, localOut, githubOut, 0, col)
+            } catch {
+              const single = tryFileUriToPath(raw)
+              if (single && isExistingDir(single)) localOut.add(single)
+              else if (githubOut) maybeCollectGitHubCandidate(raw, githubOut, col)
+            }
+          }
         }
       }
     } finally {
@@ -261,7 +278,7 @@ async function discoverFromConversationDb(dbPath, localOut, githubOut) {
  * Discover local and (optionally) remote GitHub workspaces known to Antigravity
  * Desktop, IDE & CLI, returning BMAD v7+ projects first.
  *
- * @param {{ geminiDir?: string, appSupportDirs?: string[], includeGitHub?: boolean, githubProbeOptions?: object }} [options]
+ * @param {{ geminiDir?: string, appSupportDirs?: string[], includeGitHub?: boolean, discoverViewer?: boolean, force?: boolean, githubProbeOptions?: object }} [options]
  * @returns {Promise<Array<{ path: string, name: string, kind: 'local' | 'github', bmadVersion: 'v7' | 'v6' | 'none', source: string }>>}
  */
 export async function discoverAntigravityWorkspaces(options = {}) {
@@ -275,6 +292,10 @@ export async function discoverAntigravityWorkspaces(options = {}) {
     : (options.geminiDir ? [] : defaultAppSupportDirs())
 
   const includeGitHub = options.includeGitHub !== false
+  const discoverViewer = typeof options.discoverViewer === 'boolean'
+    ? options.discoverViewer
+    : (includeGitHub && !options.geminiDir)
+
   const localCandidates = new Set()
   const githubCandidates = new Map()
 
@@ -293,9 +314,12 @@ export async function discoverAntigravityWorkspaces(options = {}) {
   await discoverFromAppGlobalStorage(appDirs, localCandidates)
 
   const found = []
+  const seenIds = new Set()
+
   for (const dirPath of localCandidates) {
     const bmadVersion = detectBmadQuick(dirPath)
     if (bmadVersion !== 'none') {
+      seenIds.add(dirPath)
       found.push({
         path: dirPath,
         name: path.basename(dirPath),
@@ -306,22 +330,40 @@ export async function discoverAntigravityWorkspaces(options = {}) {
     }
   }
 
-  // Probe discovered remote GitHub repos (bounded concurrency, max 12 repos)
-  if (includeGitHub && githubCandidates.size > 0) {
-    const remoteTargets = [...githubCandidates.values()].slice(0, 12)
-    const probed = await mapLimit(remoteTargets, 4, async (target) => {
-      const bmadVersion = await probeRemoteBmadQuick(target, options.githubProbeOptions)
-      return { target, bmadVersion }
+  // 1. Single-query GitHub GraphQL discovery across viewer's recent repos (private + public)
+  if (discoverViewer) {
+    const viewerRepos = await discoverViewerBmadRepos({
+      force: Boolean(options.force),
+      ...(options.githubProbeOptions ?? {}),
     })
-    for (const { target, bmadVersion } of probed) {
-      if (bmadVersion !== 'none') {
-        found.push({
-          path: target.id,
-          name: target.displayName,
-          kind: 'github',
-          bmadVersion,
-          source: 'antigravity-github',
-        })
+    for (const item of viewerRepos) {
+      if (seenIds.has(item.path)) continue
+      seenIds.add(item.path)
+      found.push(item)
+    }
+  }
+
+  // 2. Probe any additional GitHub repos referenced in local Antigravity configs/DB
+  if (includeGitHub && githubCandidates.size > 0) {
+    const remoteTargets = [...githubCandidates.values()]
+      .filter((t) => !seenIds.has(t.id))
+      .slice(0, 12)
+    if (remoteTargets.length > 0) {
+      const probed = await mapLimit(remoteTargets, 4, async (target) => {
+        const bmadVersion = await probeRemoteBmadQuick(target, options.githubProbeOptions)
+        return { target, bmadVersion }
+      })
+      for (const { target, bmadVersion } of probed) {
+        if (bmadVersion !== 'none' && !seenIds.has(target.id)) {
+          seenIds.add(target.id)
+          found.push({
+            path: target.id,
+            name: target.displayName,
+            kind: 'github',
+            bmadVersion,
+            source: 'antigravity-github',
+          })
+        }
       }
     }
   }

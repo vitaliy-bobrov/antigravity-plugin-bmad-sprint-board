@@ -1197,6 +1197,28 @@ function parseGitHubWorkspace(raw) {
     webUrl: `https://github.com/${owner}/${repo}${ref ? `/tree/${encodeURIComponent(ref)}` : ""}`
   };
 }
+var VIEWER_BMAD_QUERY = `
+query {
+  viewer {
+    repositories(first: 40, orderBy: { field: PUSHED_AT, direction: DESC }, affiliations: [OWNER, COLLABORATOR, ORGANIZATION_MEMBER]) {
+      nodes {
+        nameWithOwner
+        isArchived
+        defaultBranchRef { name }
+        bmadConfig: object(expression: "HEAD:_bmad/config.toml") {
+          ... on Blob { text }
+        }
+        bmadCustom: object(expression: "HEAD:_bmad/custom/config.toml") {
+          ... on Blob { text }
+        }
+        bmadUser: object(expression: "HEAD:_bmad/custom/config.user.toml") {
+          ... on Blob { text }
+        }
+      }
+    }
+  }
+}
+`.trim();
 
 // src/core/serialize.js
 import path2 from "node:path";

@@ -311,10 +311,118 @@ async function loadRepoTree(target, { cacheTtlSec = 30, forceRefresh = false, si
   }
 }
 
+const VIEWER_BMAD_QUERY = `
+query {
+  viewer {
+    repositories(first: 40, orderBy: { field: PUSHED_AT, direction: DESC }, affiliations: [OWNER, COLLABORATOR, ORGANIZATION_MEMBER]) {
+      nodes {
+        nameWithOwner
+        isArchived
+        defaultBranchRef { name }
+        bmadConfig: object(expression: "HEAD:_bmad/config.toml") {
+          ... on Blob { text }
+        }
+        bmadCustom: object(expression: "HEAD:_bmad/custom/config.toml") {
+          ... on Blob { text }
+        }
+        bmadUser: object(expression: "HEAD:_bmad/custom/config.user.toml") {
+          ... on Blob { text }
+        }
+      }
+    }
+  }
+}
+`.trim()
+
+let viewerDiscoveryCache = null
+let viewerDiscoveryAt = 0
+const VIEWER_DISCOVERY_TTL_MS = 300_000
+
+async function requestGitHubGraphql(query, { signal, transport = null, fetchImpl = fetch } = {}) {
+  const auth = transport ? { mode: transport } : await detectGitHubAuthStatus()
+  if (auth.mode === 'gh-cli') {
+    const { stdout } = await execFileAsync(
+      'gh',
+      ['api', 'graphql', '-f', `query=${query}`],
+      { maxBuffer: 8 * 1024 * 1024, timeout: 15_000, signal },
+    )
+    return JSON.parse(stdout)
+  }
+  const token = getEnvToken()
+  if (!token) return null
+  const res = await fetchImpl('https://api.github.com/graphql', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+      'User-Agent': 'antigravity-plugin-bmad-sprint-board',
+    },
+    body: JSON.stringify({ query }),
+    signal,
+  })
+  if (!res.ok) return null
+  return res.json()
+}
+
+/**
+ * Discover BMAD v7+ repositories across the signed-in GitHub user's recent
+ * personal, collaborator, and organization repos in ONE GraphQL request.
+ * Safely returns `[]` when neither `gh` CLI nor `GITHUB_TOKEN` is available.
+ */
+export async function discoverViewerBmadRepos({ force = false, signal, fetchImpl = fetch, transport = null } = {}) {
+  const now = Date.now()
+  if (!force && viewerDiscoveryCache && now - viewerDiscoveryAt < VIEWER_DISCOVERY_TTL_MS) {
+    return viewerDiscoveryCache
+  }
+  try {
+    const auth = transport ? { mode: transport, canAccessPrivate: transport !== 'public-rest' } : await detectGitHubAuthStatus({ force })
+    if (!auth.canAccessPrivate) {
+      return []
+    }
+    const resp = await requestGitHubGraphql(VIEWER_BMAD_QUERY, { signal, transport: auth.mode, fetchImpl })
+    const nodes = resp?.data?.viewer?.repositories?.nodes
+    if (!Array.isArray(nodes)) return []
+
+    const found = []
+    for (const node of nodes) {
+      if (!node || node.isArchived || !node.nameWithOwner) continue
+      const cfg = node.bmadConfig?.text ?? ''
+      const custom = node.bmadCustom?.text ?? ''
+      const user = node.bmadUser?.text ?? ''
+      if (!cfg && !custom && !user) continue
+
+      const hasOutputFolder = /output_folder\s*=/.test(cfg)
+        || /output_folder\s*=/.test(custom)
+        || /output_folder\s*=/.test(user)
+      const bmadVersion = hasOutputFolder ? 'v7' : (cfg ? 'v6' : 'none')
+      if (bmadVersion === 'none') continue
+
+      const parsed = parseGitHubWorkspace(node.nameWithOwner)
+      if (!parsed) continue
+      found.push({
+        path: parsed.id,
+        name: parsed.displayName,
+        kind: 'github',
+        bmadVersion,
+        defaultBranch: node.defaultBranchRef?.name ?? null,
+        source: 'github-viewer',
+      })
+    }
+
+    viewerDiscoveryCache = found
+    viewerDiscoveryAt = now
+    return found
+  } catch {
+    return []
+  }
+}
+
 export function clearGitHubCache(workspaceId = null) {
   if (!workspaceId) {
     treeCache.clear()
     blobCache.clear()
+    viewerDiscoveryCache = null
+    viewerDiscoveryAt = 0
     return
   }
   treeCache.delete(workspaceId)

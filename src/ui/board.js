@@ -122,6 +122,8 @@ const state = {
   wsActionInfo: null,
   lastRenderSig: null,
   hostContext: null,
+  interactingControl: false,
+  pendingRender: false,
   loading: true,
   error: null,
 }
@@ -165,10 +167,25 @@ function extractErrorText(res, fallback) {
 }
 
 function isEditingFormControl() {
+  if (state.interactingControl) return true
   const el = document.activeElement
-  if (!el) return false
-  const tag = el.tagName
-  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT'
+  if (el) {
+    const tag = el.tagName
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || tag === 'OPTION') return true
+  }
+  try {
+    if (document.querySelector('select:open, select:focus, select:focus-within')) return true
+  } catch {
+    if (document.querySelector('select:focus, select:focus-within')) return true
+  }
+  return false
+}
+
+function flushPendingRender() {
+  if (state.pendingRender && !isEditingFormControl()) {
+    state.pendingRender = false
+    render()
+  }
 }
 
 function computeSnapshotSignature(snap) {
@@ -197,13 +214,31 @@ function computeSnapshotSignature(snap) {
   })
 }
 
+function renderToastNode(msg) {
+  let el = document.getElementById('bmad-toast')
+  if (!msg) {
+    el?.remove()
+    return
+  }
+  if (!el) {
+    el = document.createElement('div')
+    el.id = 'bmad-toast'
+    el.className = 'toast'
+    el.setAttribute('role', 'status')
+    el.setAttribute('aria-live', 'polite')
+    document.body.appendChild(el)
+  }
+  el.textContent = msg
+}
+
 function showToast(msg) {
   state.toast = msg
   clearTimeout(state.toastTimer)
-  render()
+  // Update toast node directly — never rebuild #app (which would close open <select> dropdowns)
+  renderToastNode(msg)
   state.toastTimer = setTimeout(() => {
     state.toast = null
-    render()
+    renderToastNode(null)
   }, 3000)
 }
 
@@ -292,8 +327,12 @@ async function pollNow({ quiet = false, forceRefresh = false } = {}) {
     state.error = null
     state.lastRenderSig = nextSig
     schedulePoll()
-    if (changed && !isEditingFormControl()) {
-      render()
+    if (changed) {
+      if (isEditingFormControl()) {
+        state.pendingRender = true
+      } else {
+        render()
+      }
     }
   } catch (err) {
     if (!quiet) {
@@ -1133,6 +1172,12 @@ function render() {
   }
 
   const gapCount = (init?.health?.unfinished ?? 0) + (init?.health?.contradictions ?? 0)
+  const prevGraph = root.querySelector('.graph-stage')
+  const prevGraphScroll = prevGraph ? { left: prevGraph.scrollLeft, top: prevGraph.scrollTop } : null
+  const prevTable = root.querySelector('.table-wrapper')
+  const prevTableScroll = prevTable ? { left: prevTable.scrollLeft, top: prevTable.scrollTop } : null
+
+  const v7Portfolio = portfolio.filter((p) => p.version === 'v7' || p.selected)
 
   root.innerHTML = `<div class="app-shell">
     <header class="topbar">
@@ -1140,10 +1185,13 @@ function render() {
         <div class="brand-group">
           <span class="brand-mark">${icon('layers', 'icon-sm')}</span>
           <span class="brand-title">BMAD Board</span>
+          ${v7Portfolio.length > 1 ? `<select class="ws-select" data-quick-ws aria-label="Switch workspace">
+            ${v7Portfolio.map((p) => `<option value="${esc(p.path)}" ${p.selected ? 'selected' : ''}>${p.kind === 'github' ? '☁ ' : ''}${esc(p.name)}</option>`).join('')}
+          </select>` : ''}
           ${project.summaries.length > 0 ? `<select class="ws-select" data-quick-init aria-label="Select initiative">
             ${project.summaries.map((s) => `<option value="${esc(s.slug)}" ${s.selected ? 'selected' : ''}>${esc(s.slug)}${s.active ? ' ★' : ''}</option>`).join('')}
-          </select>` : (project.workspaceName ? `<span class="tag">${esc(project.workspaceName)}</span>` : '')}
-          ${project.workspaceKind === 'github' ? `<span class="tag" data-tone="info" title="${esc(project.workspacePath ?? '')}">${icon('cloud', 'icon-sm')} ${esc(project.workspaceName ?? 'GitHub')}${project.remoteRef ? ` · ${esc(project.remoteRef)}` : ''}</span>` : ''}
+          </select>` : (project.workspaceName && v7Portfolio.length <= 1 ? `<span class="tag">${esc(project.workspaceName)}</span>` : '')}
+          ${project.workspaceKind === 'github' ? `<span class="tag" data-tone="info" title="${esc(project.workspacePath ?? '')}">${icon('cloud', 'icon-sm')} ${v7Portfolio.length > 1 ? (project.remoteRef ? esc(project.remoteRef) : 'GitHub') : `${esc(project.workspaceName ?? 'GitHub')}${project.remoteRef ? ` · ${esc(project.remoteRef)}` : ''}`}</span>` : ''}
         </div>
         <div class="topbar-actions">
           <button type="button" class="live-pill" data-active="${live.activeCount > 0}" data-jump-tab="live" title="Open real-time Antigravity agent graph">
@@ -1169,14 +1217,28 @@ function render() {
       ${bodyHtml}
     </main>
     ${renderDrawer()}
-    ${state.toast ? `<div class="toast" role="status" aria-live="polite">${esc(state.toast)}</div>` : ''}
   </div>`
+
+  if (prevGraphScroll) {
+    const nextGraph = root.querySelector('.graph-stage')
+    if (nextGraph) {
+      nextGraph.scrollLeft = prevGraphScroll.left
+      nextGraph.scrollTop = prevGraphScroll.top
+    }
+  }
+  if (prevTableScroll) {
+    const nextTable = root.querySelector('.table-wrapper')
+    if (nextTable) {
+      nextTable.scrollLeft = prevTableScroll.left
+      nextTable.scrollTop = prevTableScroll.top
+    }
+  }
 }
 
 async function handleOpenWorkspaceSubmit(rawVal) {
   const val = String(rawVal ?? '').trim()
   if (!val) {
-    state.wsActionError = 'Please enter a folder path (e.g. ~/projects/my-app).'
+    state.wsActionError = 'Please enter a folder path (e.g. ~/projects/my-app) or GitHub owner/repo.'
     state.wsActionInfo = null
     render()
     return
@@ -1256,15 +1318,26 @@ async function handleDiscoverProjects() {
   try {
     const payload = await callAppTool('bmad_ui_discover_projects', {})
     state.wsActionBusy = false
-    const count = payload.discovery?.discoveredCount ?? 0
-    if (count > 0) {
-      state.wsActionInfo = `Discovered ${count} BMAD project(s) from Antigravity.`
+    const found = payload.discovery?.found ?? []
+    const localCount = found.filter((f) => f.kind !== 'github').length
+    const remoteCount = found.filter((f) => f.kind === 'github').length
+    const total = payload.discovery?.discoveredCount ?? found.length
+    if (total > 0) {
+      const breakdown = `${localCount} local${remoteCount > 0 ? ` + ${remoteCount} remote GitHub` : ''}`
+      state.wsActionInfo = `Discovered ${total} BMAD project(s) (${breakdown}).`
       applySnapshot(payload)
-      if (payload.project?.version === 'v7') state.tab = 'status'
+      if (remoteCount > 0 && state.tab === 'settings') {
+        state.tab = 'initiatives'
+      } else if (payload.project?.version === 'v7' && state.tab !== 'initiatives') {
+        state.tab = 'status'
+      }
       render()
-      showToast(`Discovered ${count} BMAD project(s)`)
+      showToast(`Discovered ${total} BMAD project(s)`)
     } else {
-      state.wsActionInfo = 'No BMAD v7+ projects found in Antigravity project metadata yet. Paste your project or ~/projects parent folder above and click Open Workspace or Scan Folder.'
+      const ghHint = payload.remoteStatus && !payload.remoteStatus.canAccessPrivate
+        ? ' Run "gh auth login" to auto-discover private GitHub repos, or paste owner/repo above.'
+        : ' Paste a local folder, ~/projects parent folder, or GitHub owner/repo above.'
+      state.wsActionInfo = `No BMAD v7+ projects discovered automatically.${ghHint}`
       applySnapshot(payload)
     }
   } catch (err) {
@@ -1461,8 +1534,49 @@ document.addEventListener('click', (event) => {
   }
 })
 
+document.addEventListener('pointerdown', (event) => {
+  if (event.target.closest?.('select, input, textarea')) {
+    state.interactingControl = true
+  }
+}, true)
+
+document.addEventListener('focusin', (event) => {
+  if (event.target.matches?.('select, input, textarea, option')) {
+    state.interactingControl = true
+  }
+})
+
+document.addEventListener('focusout', () => {
+  setTimeout(() => {
+    const el = document.activeElement
+    const tag = el?.tagName
+    const stillFocused = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || tag === 'OPTION'
+    if (!stillFocused) {
+      state.interactingControl = false
+      flushPendingRender()
+    }
+  }, 120)
+})
+
 document.addEventListener('change', (event) => {
   const el = event.target
+  state.interactingControl = false
+
+  if (el.matches('[data-quick-ws]')) {
+    const ws = el.value
+    void (async () => {
+      try {
+        const payload = await callAppTool('bmad_ui_select_workspace', { workspacePath: ws })
+        state.wsActionError = null
+        applySnapshot(payload)
+        showToast(`Switched to ${payload.project?.workspaceName ?? ws}`)
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err))
+      }
+    })()
+    return
+  }
+
   if (el.matches('[data-quick-init]')) {
     const slug = el.value
     void (async () => {
