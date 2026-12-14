@@ -3,7 +3,7 @@ import { createRequire as __bmadCreateRequire } from "node:module"; const requir
 
 // src/hooks/bmad-hook.js
 import path5 from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath as fileURLToPath2 } from "node:url";
 
 // src/core/toml.js
 var BASIC = /^"((?:[^"\\]|\\.)*)"/;
@@ -1402,6 +1402,7 @@ function serializeProject(scanResult, rootDir = null, selectedSlug = null) {
 import fs2 from "node:fs";
 import os from "node:os";
 import path3 from "node:path";
+import { fileURLToPath } from "node:url";
 var DEFAULT_SETTINGS = Object.freeze({
   hooks: {
     trackWorkspaceOnSessionStart: true,
@@ -1437,10 +1438,37 @@ var VALID_GUARDRAILS = /* @__PURE__ */ new Set(["off", "warn", "enforce"]);
 var VALID_ASK_MODES = /* @__PURE__ */ new Set(["current", "new", "copy"]);
 var VALID_GRAPH_FILTERS = /* @__PURE__ */ new Set(["all", "active", "open"]);
 var VALID_CHECKS = /* @__PURE__ */ new Set(["REQ", "B1", "B3", "U1", "U2", "E2", "C1", "C2", "L2", "L3", "L4"]);
+function expandUserPath(rawPath) {
+  if (typeof rawPath !== "string") return "";
+  let s = rawPath.trim();
+  if (s.startsWith('"') && s.endsWith('"') || s.startsWith("'") && s.endsWith("'")) {
+    s = s.slice(1, -1).trim();
+  }
+  if (!s) return "";
+  if (s.startsWith("file://")) {
+    try {
+      return path3.resolve(fileURLToPath(s));
+    } catch {
+      return s;
+    }
+  }
+  if (s === "~") return os.homedir();
+  if (s.startsWith("~/") || s.startsWith("~\\")) {
+    return path3.resolve(path3.join(os.homedir(), s.slice(2)));
+  }
+  return path3.resolve(s);
+}
+function isUnexpandedPlaceholder(value) {
+  return !value || value.includes("${");
+}
 function resolveDataDir(explicitDir = null) {
-  if (explicitDir && explicitDir.trim()) return path3.resolve(explicitDir.trim());
-  if (process.env.PLUGIN_DATA && process.env.PLUGIN_DATA.trim()) {
-    return path3.resolve(process.env.PLUGIN_DATA.trim());
+  const cleanedExplicit = typeof explicitDir === "string" ? explicitDir.trim() : "";
+  if (cleanedExplicit && !isUnexpandedPlaceholder(cleanedExplicit)) {
+    return expandUserPath(cleanedExplicit);
+  }
+  const envDir = typeof process.env.PLUGIN_DATA === "string" ? process.env.PLUGIN_DATA.trim() : "";
+  if (envDir && !isUnexpandedPlaceholder(envDir)) {
+    return expandUserPath(envDir);
   }
   return path3.join(os.homedir(), ".gemini", "antigravity", "plugin_data", "bmad-sprint-board");
 }
@@ -1667,13 +1695,15 @@ function applyHookEvent(state, payload, now = Date.now()) {
   };
   const eventName = String(payload?.hookEventName ?? "");
   const conversationId = String(payload?.conversationId ?? "unknown");
+  const rootConvId = typeof payload?.rootConversationId === "string" && payload.rootConversationId.trim() ? payload.rootConversationId.trim() : null;
+  const isChildConv = Boolean(rootConvId && rootConvId !== conversationId);
   const modelName = typeof payload?.modelName === "string" ? payload.modelName : null;
   const hints = extractHintsFromHook(payload ?? {});
   const prev = next.agents[conversationId] ?? {
     id: conversationId,
     conversationId,
-    parentId: null,
-    kind: "primary",
+    parentId: isChildConv ? rootConvId : null,
+    kind: isChildConv ? "subagent" : "primary",
     name: summarizeLabel(conversationId, modelName, payload?.lastUserInput),
     modelName,
     workspacePath: hints.workspacePath,
@@ -1956,7 +1986,7 @@ async function handleHookPayload(payload, dataDir = resolveDataDir()) {
   }
   return {};
 }
-var isMain = process.argv[1] && path5.resolve(process.argv[1]) === path5.resolve(fileURLToPath(import.meta.url));
+var isMain = process.argv[1] && path5.resolve(process.argv[1]) === path5.resolve(fileURLToPath2(import.meta.url));
 if (isMain) {
   handleHookPayload(await readStdin().catch(() => ({}))).then((result) => {
     process.stdout.write(`${JSON.stringify(result ?? {})}

@@ -8,8 +8,9 @@
  *     2. Inline chat summary card: `bmad_summary`
  * - Deterministic plain-text + structured MCP tools for the agent & CLI:
  *     `bmad_gaps`, `bmad_next`, `bmad_ticket`, `bmad_live_activity`
- * - Zero-token app-only UI helper tools (`visibility: ["app"]`, automatically
- *   disabled for non-UI CLI clients that don't advertise `io.modelcontextprotocol/ui`).
+ * - Zero-token app-only UI helper tools (`visibility: ["app"]`, returning JSON
+ *   in both `structuredContent` and `content[0].text` for maximum host compat,
+ *   and automatically disabled on non-UI CLI clients).
  *
  * Strictly read-only on BMAD files: never writes to `_bmad/` or `_bmad-output/`.
  */
@@ -28,23 +29,45 @@ import {
 import { z } from 'zod'
 import { formatTextReport } from '../core/index.js'
 import {
+  expandUserPath,
   loadSettings,
   recordWorkspace,
   removeWorkspace,
   resolveDataDir,
   updateSettings,
 } from '../state/settings.js'
-import { loadBoardSnapshot, readSafeFilePreview } from './workspace.js'
+import {
+  loadBoardSnapshot,
+  readSafeFilePreview,
+  scanAndRegisterFolder,
+  syncDiscoveredWorkspaces,
+} from './workspace.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 
 export const BOARD_UI_URI = 'ui://bmad-sprint-board/board.html'
 export const INLINE_UI_URI = 'ui://bmad-sprint-board/inline-card.html'
 
+function uiOk(payload) {
+  return {
+    content: [{ type: 'text', text: JSON.stringify(payload) }],
+    structuredContent: payload,
+  }
+}
+
+function uiFail(message) {
+  return {
+    isError: true,
+    content: [{ type: 'text', text: message }],
+    structuredContent: { error: message },
+  }
+}
+
 export function parseCliArgs(argv) {
   let dataDir = null
   let uiDir = null
   let defaultWorkspace = null
+  let geminiDir = undefined
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]
     if (arg === '--data-dir' && argv[i + 1]) {
@@ -59,12 +82,17 @@ export function parseCliArgs(argv) {
       defaultWorkspace = argv[++i]
     } else if (arg.startsWith('--workspace=')) {
       defaultWorkspace = arg.slice('--workspace='.length)
+    } else if (arg === '--gemini-dir' && argv[i + 1]) {
+      geminiDir = argv[++i]
+    } else if (arg.startsWith('--gemini-dir=')) {
+      geminiDir = arg.slice('--gemini-dir='.length)
     }
   }
   return {
     dataDir: resolveDataDir(dataDir),
     uiDir,
     defaultWorkspace,
+    geminiDir,
   }
 }
 
@@ -146,6 +174,7 @@ export function createBmadServer(options = {}) {
     dataDir: resolveDataDir(options.dataDir),
     uiDir: options.uiDir ?? null,
     defaultWorkspace: options.defaultWorkspace ?? null,
+    geminiDir: options.geminiDir ?? undefined,
   }
 
   const server = new McpServer({
@@ -164,7 +193,7 @@ export function createBmadServer(options = {}) {
         cachedRoots = res.roots
           .map((r) => r.uri)
           .filter((u) => typeof u === 'string' && u.startsWith('file://'))
-          .map((u) => decodeURIComponent(new URL(u).pathname))
+          .map((u) => expandUserPath(u))
       }
     } catch {
       // Ignore if client doesn't implement roots/list
@@ -172,7 +201,7 @@ export function createBmadServer(options = {}) {
     return cachedRoots
   }
 
-  // Register UI resources (default-deny CSP — zero external network origins needed!)
+  // Register UI resources (default-deny CSP — zero external network origins needed)
   registerAppResource(
     server,
     'BMAD Sprint Board UI',
@@ -233,7 +262,7 @@ export function createBmadServer(options = {}) {
       title: 'BMAD Sprint Board',
       description: 'Open or refresh the interactive BMAD v7+ Sprint Board (Status, Live Agent Execution Graph, Kanban, Requirements, Epics, Portfolio, Settings) in the Antigravity side panel or full-page sidebar. Read-only on BMAD files.',
       inputSchema: {
-        workspacePath: z.string().optional().describe('Absolute path to a BMAD v7+ project workspace. Optional: auto-resolves active workspace.'),
+        workspacePath: z.string().optional().describe('Path to a BMAD v7+ project workspace (supports ~). Optional: auto-discovers from Antigravity projects.'),
         initiative: z.string().optional().describe('Optional initiative slug to view (local selection only; does not modify BMAD config).'),
         view: z.enum(['status', 'live', 'kanban', 'requirements', 'epics', 'initiatives', 'settings']).optional().describe('Optional initial tab to open.'),
       },
@@ -257,6 +286,7 @@ export function createBmadServer(options = {}) {
         view: args.view ?? null,
         mcpRoots: roots,
         includePortfolio: true,
+        geminiDir: opts.geminiDir,
       })
       return {
         content: [{ type: 'text', text: formatTextReport(snapshot.project, args.initiative ?? null) }],
@@ -289,6 +319,7 @@ export function createBmadServer(options = {}) {
         initiativeSlug: args.initiative ?? null,
         mcpRoots: roots,
         includePortfolio: false,
+        geminiDir: opts.geminiDir,
       })
       return {
         content: [{ type: 'text', text: formatTextReport(snapshot.project, args.initiative ?? null) }],
@@ -337,6 +368,7 @@ export function createBmadServer(options = {}) {
         initiativeSlug: args.initiative ?? null,
         mcpRoots: roots,
         includePortfolio: false,
+        geminiDir: opts.geminiDir,
       })
       const init = snapshot.selectedInitiative
       const gaps = (init?.gaps ?? []).filter((g) => {
@@ -377,6 +409,7 @@ export function createBmadServer(options = {}) {
         initiativeSlug: args.initiative ?? null,
         mcpRoots: roots,
         includePortfolio: false,
+        geminiDir: opts.geminiDir,
       })
       const init = snapshot.selectedInitiative
       const next = init?.next ?? null
@@ -420,6 +453,7 @@ export function createBmadServer(options = {}) {
         initiativeSlug: args.initiative ?? null,
         mcpRoots: roots,
         includePortfolio: false,
+        geminiDir: opts.geminiDir,
       })
       const init = snapshot.selectedInitiative
       if (!init) {
@@ -465,6 +499,7 @@ export function createBmadServer(options = {}) {
         initiativeSlug: args.initiative ?? null,
         mcpRoots: roots,
         includePortfolio: false,
+        geminiDir: opts.geminiDir,
       })
       return {
         content: [{ type: 'text', text: formatLiveText(snapshot) }],
@@ -480,6 +515,7 @@ export function createBmadServer(options = {}) {
   // =========================================================================
   // App-only UI helper tools (0 LLM tokens — hidden from model in UI hosts,
   // and disabled on non-UI clients like Antigravity CLI during initialize).
+  // Every tool returns JSON in BOTH `structuredContent` AND `content[0].text`.
   // =========================================================================
   const appOnlyTools = []
 
@@ -499,17 +535,84 @@ export function createBmadServer(options = {}) {
         _meta: { ui: { visibility: ['app'] } },
       },
       async (args = {}) => {
-        const roots = await refreshMcpRoots()
-        const snapshot = await loadBoardSnapshot({
-          dataDir: opts.dataDir,
-          workspacePath: args.workspacePath ?? opts.defaultWorkspace,
-          initiativeSlug: args.initiative ?? null,
-          mcpRoots: roots,
-          includePortfolio: args.includePortfolio !== false,
-        })
-        return {
-          content: [{ type: 'text', text: 'ok' }],
-          structuredContent: snapshot,
+        try {
+          const roots = await refreshMcpRoots()
+          const snapshot = await loadBoardSnapshot({
+            dataDir: opts.dataDir,
+            workspacePath: args.workspacePath ?? opts.defaultWorkspace,
+            initiativeSlug: args.initiative ?? null,
+            mcpRoots: roots,
+            includePortfolio: args.includePortfolio !== false,
+            geminiDir: opts.geminiDir,
+          })
+          return uiOk(snapshot)
+        } catch (err) {
+          return uiFail(err instanceof Error ? err.message : String(err))
+        }
+      },
+    ),
+  )
+
+  appOnlyTools.push(
+    registerAppTool(
+      server,
+      'bmad_ui_discover_projects',
+      {
+        title: 'Discover Antigravity BMAD Projects',
+        description: 'Force-scan Antigravity project configs and conversation metadata for BMAD v7+ workspaces.',
+        inputSchema: {},
+        annotations: { readOnlyHint: true, openWorldHint: false },
+        _meta: { ui: { visibility: ['app'] } },
+      },
+      async () => {
+        try {
+          const roots = await refreshMcpRoots()
+          const discovery = await syncDiscoveredWorkspaces(opts.dataDir, {
+            force: true,
+            mcpRoots: roots,
+            geminiDir: opts.geminiDir,
+          })
+          const snapshot = await loadBoardSnapshot({
+            dataDir: opts.dataDir,
+            mcpRoots: roots,
+            includePortfolio: true,
+            geminiDir: opts.geminiDir,
+          })
+          return uiOk({ ...snapshot, discovery })
+        } catch (err) {
+          return uiFail(err instanceof Error ? err.message : String(err))
+        }
+      },
+    ),
+  )
+
+  appOnlyTools.push(
+    registerAppTool(
+      server,
+      'bmad_ui_scan_folder',
+      {
+        title: 'Scan Parent Folder for BMAD Projects',
+        description: 'Scan a local parent folder (up to 3 levels deep) for BMAD v7+ projects and add them to the portfolio.',
+        inputSchema: {
+          folderPath: z.string(),
+        },
+        annotations: { readOnlyHint: true, openWorldHint: false },
+        _meta: { ui: { visibility: ['app'] } },
+      },
+      async (args) => {
+        try {
+          const scanResult = scanAndRegisterFolder(opts.dataDir, args.folderPath)
+          const roots = await refreshMcpRoots()
+          const snapshot = await loadBoardSnapshot({
+            dataDir: opts.dataDir,
+            workspacePath: scanResult.selected ?? undefined,
+            mcpRoots: roots,
+            includePortfolio: true,
+            geminiDir: opts.geminiDir,
+          })
+          return uiOk({ ...snapshot, folderScan: scanResult })
+        } catch (err) {
+          return uiFail(err instanceof Error ? err.message : String(err))
         }
       },
     ),
@@ -521,7 +624,7 @@ export function createBmadServer(options = {}) {
       'bmad_ui_select_workspace',
       {
         title: 'Select BMAD Workspace',
-        description: 'Switch or add/pin a BMAD project workspace in the UI.',
+        description: 'Switch or add/pin a BMAD project workspace in the UI (expands ~ and strips quotes).',
         inputSchema: {
           workspacePath: z.string(),
           pin: z.boolean().optional(),
@@ -529,20 +632,23 @@ export function createBmadServer(options = {}) {
         _meta: { ui: { visibility: ['app'] } },
       },
       async (args) => {
-        const abs = path.resolve(args.workspacePath.trim())
-        if (!fs.existsSync(abs) || !fs.statSync(abs).isDirectory()) {
-          throw new Error(`Directory not found: ${abs}`)
-        }
-        recordWorkspace(opts.dataDir, abs, { pin: Boolean(args.pin) })
-        updateSettings(opts.dataDir, { workspaces: { selectedWorkspace: abs } })
-        const snapshot = await loadBoardSnapshot({
-          dataDir: opts.dataDir,
-          workspacePath: abs,
-          includePortfolio: true,
-        })
-        return {
-          content: [{ type: 'text', text: `Switched workspace to ${abs}` }],
-          structuredContent: snapshot,
+        try {
+          const abs = expandUserPath(args.workspacePath)
+          if (!abs) return uiFail('Please enter a workspace folder path.')
+          if (!fs.existsSync(abs) || !fs.statSync(abs).isDirectory()) {
+            return uiFail(`Directory not found: ${abs}`)
+          }
+          recordWorkspace(opts.dataDir, abs, { pin: Boolean(args.pin) })
+          updateSettings(opts.dataDir, { workspaces: { selectedWorkspace: abs } })
+          const snapshot = await loadBoardSnapshot({
+            dataDir: opts.dataDir,
+            workspacePath: abs,
+            includePortfolio: true,
+            geminiDir: opts.geminiDir,
+          })
+          return uiOk(snapshot)
+        } catch (err) {
+          return uiFail(err instanceof Error ? err.message : String(err))
         }
       },
     ),
@@ -561,15 +667,17 @@ export function createBmadServer(options = {}) {
         _meta: { ui: { visibility: ['app'] } },
       },
       async (args) => {
-        const nextSettings = removeWorkspace(opts.dataDir, args.workspacePath)
-        const snapshot = await loadBoardSnapshot({
-          dataDir: opts.dataDir,
-          workspacePath: nextSettings.workspaces.selectedWorkspace,
-          includePortfolio: true,
-        })
-        return {
-          content: [{ type: 'text', text: 'Removed workspace from saved list.' }],
-          structuredContent: snapshot,
+        try {
+          const nextSettings = removeWorkspace(opts.dataDir, expandUserPath(args.workspacePath))
+          const snapshot = await loadBoardSnapshot({
+            dataDir: opts.dataDir,
+            workspacePath: nextSettings.workspaces.selectedWorkspace,
+            includePortfolio: true,
+            geminiDir: opts.geminiDir,
+          })
+          return uiOk(snapshot)
+        } catch (err) {
+          return uiFail(err instanceof Error ? err.message : String(err))
         }
       },
     ),
@@ -589,17 +697,19 @@ export function createBmadServer(options = {}) {
         _meta: { ui: { visibility: ['app'] } },
       },
       async (args) => {
-        const roots = await refreshMcpRoots()
-        const snapshot = await loadBoardSnapshot({
-          dataDir: opts.dataDir,
-          workspacePath: args.workspacePath ?? opts.defaultWorkspace,
-          initiativeSlug: args.initiative,
-          mcpRoots: roots,
-          includePortfolio: true,
-        })
-        return {
-          content: [{ type: 'text', text: `Selected initiative ${args.initiative}` }],
-          structuredContent: snapshot,
+        try {
+          const roots = await refreshMcpRoots()
+          const snapshot = await loadBoardSnapshot({
+            dataDir: opts.dataDir,
+            workspacePath: args.workspacePath ?? opts.defaultWorkspace,
+            initiativeSlug: args.initiative,
+            mcpRoots: roots,
+            includePortfolio: true,
+            geminiDir: opts.geminiDir,
+          })
+          return uiOk(snapshot)
+        } catch (err) {
+          return uiFail(err instanceof Error ? err.message : String(err))
         }
       },
     ),
@@ -634,10 +744,11 @@ export function createBmadServer(options = {}) {
         _meta: { ui: { visibility: ['app'] } },
       },
       async (args) => {
-        const updated = updateSettings(opts.dataDir, args)
-        return {
-          content: [{ type: 'text', text: 'Settings saved.' }],
-          structuredContent: { settings: updated },
+        try {
+          const updated = updateSettings(opts.dataDir, args)
+          return uiOk({ settings: updated })
+        } catch (err) {
+          return uiFail(err instanceof Error ? err.message : String(err))
         }
       },
     ),
@@ -658,23 +769,34 @@ export function createBmadServer(options = {}) {
         _meta: { ui: { visibility: ['app'] } },
       },
       async (args) => {
-        const settings = loadSettings(opts.dataDir)
-        const ws = args.workspacePath ?? settings.workspaces.selectedWorkspace ?? opts.defaultWorkspace
-        const preview = await readSafeFilePreview(ws, args.filePath)
-        return {
-          content: [{ type: 'text', text: preview.content }],
-          structuredContent: preview,
+        try {
+          const settings = loadSettings(opts.dataDir)
+          const ws = args.workspacePath ?? settings.workspaces.selectedWorkspace ?? opts.defaultWorkspace
+          const preview = await readSafeFilePreview(ws, args.filePath)
+          return uiOk(preview)
+        } catch (err) {
+          return uiFail(err instanceof Error ? err.message : String(err))
         }
       },
     ),
   )
 
-  // Keep CLI/non-UI model context clean by hiding app-only tools when client
-  // does not advertise io.modelcontextprotocol/ui support.
+  // Keep Antigravity CLI model context clean by hiding internal `bmad_ui_*`
+  // tools ONLY when the client explicitly identifies as a CLI without UI
+  // capabilities. Never disable app-only tools for desktop/unknown hosts whose
+  // MCP client may omit the `io.modelcontextprotocol/ui` initialize extension
+  // while still rendering MCP Apps iframes.
   server.server.oninitialized = () => {
     const caps = server.server.getClientCapabilities?.()
-    const hasUi = Boolean(getUiCapability(caps))
-    if (!hasUi) {
+    const clientInfo = server.server.getClientVersion?.()
+    const hasUi = Boolean(
+      getUiCapability(caps)
+      || caps?.extensions?.['com.google.antigravity/ui']
+      || caps?.experimental?.['io.modelcontextprotocol/ui'],
+    )
+    const isExplicitCli = typeof clientInfo?.name === 'string'
+      && /\b(cli|agy)\b|antigravity-cli/i.test(clientInfo.name)
+    if (!hasUi && isExplicitCli) {
       for (const tool of appOnlyTools) {
         tool?.disable?.()
       }

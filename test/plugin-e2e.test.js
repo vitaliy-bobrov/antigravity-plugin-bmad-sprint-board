@@ -18,8 +18,10 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import {
   DEFAULT_SETTINGS,
+  expandUserPath,
   loadSettings,
   recordWorkspace,
+  resolveDataDir,
   updateSettings,
 } from '../src/state/settings.js'
 import {
@@ -27,6 +29,10 @@ import {
   computeLiveOverlay,
   recordHookEvent,
 } from '../src/state/activity.js'
+import {
+  discoverAntigravityWorkspaces,
+  scanDirectoryForBmad,
+} from '../src/server/discovery.js'
 import { createNodeIo, scanProject, serializeProject } from '../src/core/index.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
@@ -450,4 +456,130 @@ test('renderLiveGraphSvg renders ticket DAG, parallel swarm nodes, and animated 
   assert.match(svg, /2 LIVE/)
   assert.match(svg, /SWARM/)
 })
+
+test('expandUserPath and resolveDataDir handle ~, quotes, file:// URIs, and unexpanded ${PLUGIN_DATA}', () => {
+  assert.equal(expandUserPath('~'), os.homedir())
+  assert.equal(expandUserPath('~/projects/demo'), path.resolve(path.join(os.homedir(), 'projects/demo')))
+  assert.equal(expandUserPath('  "~/projects/demo"  '), path.resolve(path.join(os.homedir(), 'projects/demo')))
+  assert.equal(expandUserPath("'~/projects/demo'"), path.resolve(path.join(os.homedir(), 'projects/demo')))
+  assert.equal(expandUserPath('file:///tmp/bmad-test'), path.resolve('/tmp/bmad-test'))
+
+  const expectedDefault = path.join(os.homedir(), '.gemini', 'antigravity', 'plugin_data', 'bmad-sprint-board')
+  const prevEnv = process.env.PLUGIN_DATA
+  try {
+    delete process.env.PLUGIN_DATA
+    assert.equal(resolveDataDir('${PLUGIN_DATA}'), expectedDefault)
+    assert.equal(resolveDataDir(''), expectedDefault)
+    process.env.PLUGIN_DATA = '${PLUGIN_DATA}'
+    assert.equal(resolveDataDir(null), expectedDefault)
+  } finally {
+    if (prevEnv === undefined) delete process.env.PLUGIN_DATA
+    else process.env.PLUGIN_DATA = prevEnv
+  }
+})
+
+test('discoverAntigravityWorkspaces and scanDirectoryForBmad find BMAD v7 projects from configs, storage.json, and subfolders', async () => {
+  const wsFromProjects = createSampleBmadWorkspace()
+  const wsFromStorage = createSampleBmadWorkspace()
+  const fakeGemini = createTempDir('bmad-fake-gemini-')
+  const fakeAppSupport = createTempDir('bmad-fake-app-')
+
+  // 1. Registered in ~/.gemini/config/projects/*.json
+  writeFile(fakeGemini, 'config/projects/vip.json', JSON.stringify({
+    name: 'VIP Project',
+    workspaceUri: `file://${wsFromProjects}`,
+  }))
+
+  // 2. Opened in Antigravity Desktop storage.json (as an object key under profileAssociations.workspaces)
+  writeFile(fakeAppSupport, 'User/globalStorage/storage.json', JSON.stringify({
+    profileAssociations: {
+      workspaces: {
+        [`file://${wsFromStorage}`]: '__default__profile__',
+      },
+    },
+  }))
+
+  const discovered = await discoverAntigravityWorkspaces({
+    geminiDir: fakeGemini,
+    appSupportDirs: [fakeAppSupport],
+  })
+  const discoveredPaths = discovered.map((d) => d.path)
+  assert.ok(discoveredPaths.includes(path.resolve(wsFromProjects)), 'should discover from config/projects/*.json')
+  assert.ok(discoveredPaths.includes(path.resolve(wsFromStorage)), 'should discover from storage.json keys')
+  assert.ok(discovered.every((d) => d.bmadVersion === 'v7'))
+
+  // 3. Bounded parent folder scanner finds nested BMAD v7 repos
+  const parentDir = createTempDir('bmad-parent-scan-')
+  writeFile(parentDir, 'repo-a/_bmad/config.toml', '[core]\noutput_folder = "{project-root}/_bmad-output"\n')
+  writeFile(parentDir, 'group/repo-b/_bmad/config.toml', '[core]\noutput_folder = "{project-root}/_bmad-output"\n')
+  writeFile(parentDir, 'non-bmad/README.md', '# hello\n')
+
+  const scanned = scanDirectoryForBmad(parentDir)
+  assert.equal(scanned.length, 2)
+  assert.deepEqual(scanned.map((s) => s.name).sort(), ['repo-a', 'repo-b'])
+})
+
+test('bundled dist/server.mjs auto-discovers projects on empty open, keeps UI tools enabled for desktop hosts, and returns clear errors', async () => {
+  const ws = createSampleBmadWorkspace()
+  const parentDir = createTempDir('bmad-scan-root-')
+  writeFile(parentDir, 'nested-app/_bmad/config.toml', '[core]\noutput_folder = "{project-root}/_bmad-output"\n')
+
+  const fakeGemini = createTempDir('bmad-server-gemini-')
+  writeFile(fakeGemini, 'config/projects/auto.json', JSON.stringify({
+    workspacePath: ws,
+  }))
+
+  const dataDir = createTempDir('bmad-server-discover-data-')
+  const serverBin = path.join(ROOT, 'dist', 'server.mjs')
+
+  // Simulate Antigravity Desktop host that omits `io.modelcontextprotocol/ui` in initialize
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [serverBin, '--data-dir', dataDir, '--gemini-dir', fakeGemini],
+  })
+  const desktopClient = new Client(
+    { name: 'antigravity-desktop', version: '2.38.0' },
+    { capabilities: {} },
+  )
+  await desktopClient.connect(transport)
+
+  try {
+    const { tools } = await desktopClient.listTools()
+    const names = tools.map((t) => t.name)
+    assert.ok(names.includes('bmad_ui_select_workspace'), 'Desktop host must keep bmad_ui_select_workspace enabled')
+    assert.ok(names.includes('bmad_ui_discover_projects'))
+    assert.ok(names.includes('bmad_ui_scan_folder'))
+
+    // 1. Manual launch (`{}`) auto-discovers the BMAD v7 project immediately
+    const openEmpty = await desktopClient.callTool({ name: 'bmad_open_board', arguments: {} })
+    assert.equal(openEmpty.structuredContent.project.version, 'v7')
+    assert.equal(openEmpty.structuredContent.project.workspacePath, path.resolve(ws))
+
+    // 2. bmad_ui_discover_projects returns JSON in BOTH structuredContent and content[0].text
+    const discRes = await desktopClient.callTool({ name: 'bmad_ui_discover_projects', arguments: {} })
+    assert.equal(discRes.isError, undefined)
+    assert.equal(discRes.structuredContent.discovery.discoveredCount, 1)
+    assert.equal(JSON.parse(discRes.content[0].text).discovery.discoveredCount, 1)
+
+    // 3. bmad_ui_scan_folder finds nested BMAD v7 repos
+    const scanRes = await desktopClient.callTool({
+      name: 'bmad_ui_scan_folder',
+      arguments: { folderPath: `"${parentDir}"` },
+    })
+    assert.equal(scanRes.isError, undefined)
+    assert.equal(scanRes.structuredContent.folderScan.found.length, 1)
+    assert.equal(scanRes.structuredContent.folderScan.found[0].name, 'nested-app')
+
+    // 4. bmad_ui_select_workspace with invalid path returns structured isError with clear text
+    const badRes = await desktopClient.callTool({
+      name: 'bmad_ui_select_workspace',
+      arguments: { workspacePath: '/nonexistent/bmad/path/xyz-123' },
+    })
+    assert.equal(badRes.isError, true)
+    assert.match(badRes.content[0].text, /Directory not found/)
+  } finally {
+    await desktopClient.close()
+  }
+})
+
 

@@ -8,6 +8,7 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 
 export const DEFAULT_SETTINGS = Object.freeze({
   hooks: {
@@ -41,10 +42,43 @@ const VALID_ASK_MODES = new Set(['current', 'new', 'copy'])
 const VALID_GRAPH_FILTERS = new Set(['all', 'active', 'open'])
 const VALID_CHECKS = new Set(['REQ', 'B1', 'B3', 'U1', 'U2', 'E2', 'C1', 'C2', 'L2', 'L3', 'L4'])
 
+/**
+ * Clean and expand user-entered paths: strips surrounding quotes, converts
+ * `file://` URIs, and expands leading `~` to the user's home directory.
+ */
+export function expandUserPath(rawPath) {
+  if (typeof rawPath !== 'string') return ''
+  let s = rawPath.trim()
+  if ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'"))) {
+    s = s.slice(1, -1).trim()
+  }
+  if (!s) return ''
+  if (s.startsWith('file://')) {
+    try {
+      return path.resolve(fileURLToPath(s))
+    } catch {
+      return s
+    }
+  }
+  if (s === '~') return os.homedir()
+  if (s.startsWith('~/') || s.startsWith('~\\')) {
+    return path.resolve(path.join(os.homedir(), s.slice(2)))
+  }
+  return path.resolve(s)
+}
+
+function isUnexpandedPlaceholder(value) {
+  return !value || value.includes('${')
+}
+
 export function resolveDataDir(explicitDir = null) {
-  if (explicitDir && explicitDir.trim()) return path.resolve(explicitDir.trim())
-  if (process.env.PLUGIN_DATA && process.env.PLUGIN_DATA.trim()) {
-    return path.resolve(process.env.PLUGIN_DATA.trim())
+  const cleanedExplicit = typeof explicitDir === 'string' ? explicitDir.trim() : ''
+  if (cleanedExplicit && !isUnexpandedPlaceholder(cleanedExplicit)) {
+    return expandUserPath(cleanedExplicit)
+  }
+  const envDir = typeof process.env.PLUGIN_DATA === 'string' ? process.env.PLUGIN_DATA.trim() : ''
+  if (envDir && !isUnexpandedPlaceholder(envDir)) {
+    return expandUserPath(envDir)
   }
   return path.join(os.homedir(), '.gemini', 'antigravity', 'plugin_data', 'bmad-sprint-board')
 }

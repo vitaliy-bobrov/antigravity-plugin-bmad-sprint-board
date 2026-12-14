@@ -96,11 +96,84 @@ const state = {
   hostSupportsMessage: true,
   hostSupportsContext: true,
   addWsDraft: '',
+  wsActionBusy: false,
+  wsActionError: null,
+  wsActionInfo: null,
+  lastRenderSig: null,
   loading: true,
   error: null,
 }
 
 const app = new App({ name: 'BMAD Sprint Board', version: '1.0.0' })
+let connectPromise = null
+
+function extractPayload(raw) {
+  if (!raw || typeof raw !== 'object') return null
+  if (raw.structuredContent && typeof raw.structuredContent === 'object') {
+    return raw.structuredContent
+  }
+  if (Array.isArray(raw.content)) {
+    const textItem = raw.content.find((c) => c && typeof c === 'object' && c.type === 'text' && typeof c.text === 'string')
+    if (textItem?.text) {
+      try {
+        const parsed = JSON.parse(textItem.text)
+        if (parsed && typeof parsed === 'object') return parsed
+      } catch {
+        return { message: textItem.text }
+      }
+    }
+  }
+  return null
+}
+
+function extractErrorText(res, fallback) {
+  const payload = extractPayload(res)
+  if (payload && typeof payload.error === 'string' && payload.error.trim()) {
+    return payload.error.trim()
+  }
+  if (Array.isArray(res?.content)) {
+    const joined = res.content
+      .filter((c) => c && c.type === 'text' && typeof c.text === 'string')
+      .map((c) => c.text.trim())
+      .filter(Boolean)
+      .join('\n')
+    if (joined) return joined
+  }
+  return fallback
+}
+
+function isEditingFormControl() {
+  const el = document.activeElement
+  if (!el) return false
+  const tag = el.tagName
+  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT'
+}
+
+function computeSnapshotSignature(snap) {
+  if (!snap) return ''
+  const p = snap.project ?? {}
+  const init = snap.selectedInitiative
+  const live = snap.live ?? {}
+  return JSON.stringify({
+    ws: p.workspacePath,
+    ver: p.version,
+    sel: p.selectedInitiative,
+    inits: (p.summaries ?? []).map((s) => [s.slug, s.settled, s.tickets, s.unfinished, s.contradictions]),
+    counts: init?.counts ?? null,
+    health: init?.health ?? null,
+    gaps: (init?.gaps ?? []).map((g) => [g.id, g.items, g.severity]),
+    live: [
+      live.activeCount,
+      live.parallelCount,
+      live.totalTracked,
+      (live.agents ?? []).map((a) => [a.id, a.status, a.currentTool, a.currentTarget, a.ticketRefs]),
+      (live.warnings ?? []).map((w) => w.message),
+      (live.events ?? []).slice(0, 12).map((e) => e.ts),
+    ],
+    portfolio: (snap.portfolio ?? []).map((x) => [x.path, x.version, x.activeAgents, x.selected, x.unfinished, x.contradictions]),
+    settings: snap.settings ?? null,
+  })
+}
 
 function showToast(msg) {
   state.toast = msg
@@ -109,7 +182,7 @@ function showToast(msg) {
   state.toastTimer = setTimeout(() => {
     state.toast = null
     render()
-  }, 2400)
+  }, 3000)
 }
 
 function applySnapshot(snap) {
@@ -118,6 +191,7 @@ function applySnapshot(snap) {
   state.snapshot = snap
   state.loading = false
   state.error = null
+  state.lastRenderSig = computeSnapshotSignature(snap)
   if (snap.view && TABS.some((t) => t.id === snap.view)) {
     state.tab = snap.view
   }
@@ -131,18 +205,43 @@ function applySnapshot(snap) {
 function schedulePoll() {
   clearInterval(state.pollTimer)
   const interval = state.snapshot?.settings?.live?.pollIntervalMs ?? 2000
-  if (state.livePaused || !interval || interval <= 0 || window.__BMAD_DEMO_DATA__) return
+  const hasWorkspace = Boolean(state.snapshot?.project?.workspacePath && state.snapshot?.project?.version === 'v7')
+  if (state.livePaused || !interval || interval <= 0 || !hasWorkspace || window.__BMAD_DEMO_DATA__) return
   state.pollTimer = setInterval(() => {
-    if (document.visibilityState === 'hidden') return
+    if (document.visibilityState === 'hidden' || isEditingFormControl()) return
     void pollNow({ quiet: true })
   }, Math.max(1000, interval))
 }
 
+async function ensureConnected() {
+  if (window.__BMAD_DEMO_DATA__) return
+  if (connectPromise) return connectPromise
+  connectPromise = (async () => {
+    try {
+      await app.connect()
+      applyHostTheme(app.getHostContext())
+    } catch (err) {
+      connectPromise = null
+      throw err
+    }
+  })()
+  return connectPromise
+}
+
 async function callAppTool(name, args = {}) {
   if (window.__BMAD_DEMO_DATA__) {
-    return { structuredContent: state.snapshot }
+    return state.snapshot
   }
-  return app.callServerTool({ name, arguments: args })
+  await ensureConnected()
+  const res = await app.callServerTool({ name, arguments: args })
+  if (res?.isError) {
+    throw new Error(extractErrorText(res, `Tool "${name}" returned an error.`))
+  }
+  const payload = extractPayload(res)
+  if (!payload) {
+    throw new Error(`Tool "${name}" returned an empty response.`)
+  }
+  return payload
 }
 
 async function pollNow({ quiet = false } = {}) {
@@ -151,21 +250,26 @@ async function pollNow({ quiet = false } = {}) {
   try {
     const ws = state.snapshot?.project?.workspacePath ?? undefined
     const init = state.snapshot?.project?.selectedInitiative ?? undefined
-    const res = await callAppTool('bmad_ui_poll', {
+    const payload = await callAppTool('bmad_ui_poll', {
       workspacePath: ws,
       initiative: init,
       includePortfolio: state.tab === 'initiatives' || state.tab === 'settings',
     })
-    if (res?.structuredContent) {
-      state.snapshot = {
-        ...state.snapshot,
-        ...res.structuredContent,
-        portfolio: res.structuredContent.portfolio?.length
-          ? res.structuredContent.portfolio
-          : (state.snapshot?.portfolio ?? []),
-      }
-      state.loading = false
-      state.error = null
+    const merged = {
+      ...state.snapshot,
+      ...payload,
+      portfolio: payload.portfolio?.length
+        ? payload.portfolio
+        : (state.snapshot?.portfolio ?? []),
+    }
+    const nextSig = computeSnapshotSignature(merged)
+    const changed = nextSig !== state.lastRenderSig
+    state.snapshot = merged
+    state.loading = false
+    state.error = null
+    state.lastRenderSig = nextSig
+    schedulePoll()
+    if (changed && !isEditingFormControl()) {
       render()
     }
   } catch (err) {
@@ -250,12 +354,12 @@ async function openWorkspaceFile(fileInfo) {
   }
 
   try {
-    const res = await callAppTool('bmad_ui_read_file_preview', {
+    const preview = await callAppTool('bmad_ui_read_file_preview', {
       workspacePath: state.snapshot?.project?.workspacePath,
       filePath: fileInfo.path,
     })
-    if (res?.structuredContent) {
-      state.filePreview = res.structuredContent
+    if (preview) {
+      state.filePreview = preview
       render()
     }
   } catch (err) {
@@ -765,14 +869,29 @@ function renderSettingsView(settings) {
     </div>
 
     <div class="card" style="grid-column:1 / -1">
-      <div class="section-head"><span>Add / Pin BMAD Project Workspace</span></div>
-      <div style="display:flex;gap:6px;flex-wrap:wrap">
-        <input type="text" class="text-input" style="flex:1;min-width:220px" placeholder="/absolute/path/to/your-bmad-v7-project" data-ws-input value="${esc(state.addWsDraft)}" />
-        <button type="button" class="btn btn-primary" data-add-ws="1">Add & Open</button>
-      </div>
-      <div class="field-desc">Tip: Workspaces are also discovered automatically whenever you open a conversation in a BMAD v7+ repo.</div>
+      ${renderWorkspaceFinderBox({ heading: 'Add, Scan, or Auto-Discover BMAD Projects' })}
     </div>
   </div>`
+}
+
+function renderWorkspaceFinderBox({ heading = 'Open or Discover a BMAD v7+ Project', compact = false } = {}) {
+  const busy = state.wsActionBusy
+  return `
+    <div class="section-head"><span>${esc(heading)}</span></div>
+    <div data-ws-form="1" style="display:flex;flex-direction:column;gap:8px">
+      <div style="display:flex;gap:6px;flex-wrap:wrap">
+        <input type="text" class="text-input" style="flex:1;min-width:210px" placeholder="~/projects/my-bmad-app or ~/projects (to scan subfolders)" data-ws-input value="${esc(state.addWsDraft)}" ${busy ? 'disabled' : ''} />
+        <button type="button" class="btn btn-primary" data-add-ws="1" ${busy ? 'disabled' : ''}>${busy ? 'Working…' : 'Open Workspace'}</button>
+        <button type="button" class="btn" data-scan-folder="1" ${busy ? 'disabled' : ''} title="Scan subfolders (up to 3 levels) for BMAD v7+ projects">Scan Folder</button>
+      </div>
+      <div class="split-actions">
+        <button type="button" class="btn btn-sm" data-discover-projects="1" ${busy ? 'disabled' : ''}>↻ Auto-Discover Antigravity Projects</button>
+        ${!compact ? '<span class="field-desc">Checks Antigravity project configs, recent workspaces, and supports <code>~</code> paths.</span>' : ''}
+      </div>
+      ${state.wsActionError ? `<div class="warning-banner" style="padding:6px 9px;font-size:11.5px">${esc(state.wsActionError)}</div>` : ''}
+      ${state.wsActionInfo ? `<div class="field-desc" style="color:var(--bmad-brand);font-weight:600">${esc(state.wsActionInfo)}</div>` : ''}
+    </div>
+  `
 }
 
 function renderDrawer() {
@@ -868,17 +987,17 @@ function render() {
     bodyHtml = `<div class="warning-banner"><strong>Error</strong><div>${esc(state.error)}</div></div>`
   } else if (project.version === 'v6' && state.tab !== 'settings' && state.tab !== 'initiatives') {
     bodyHtml = `<div class="empty-box">
-      <strong>BMAD v6 project detected</strong>
-      <div class="field-desc">This plugin targets <strong>BMAD v7+</strong> ticket stores (<code>_bmad/config.toml</code> + <code>tickets.toml</code>). Upgrade the project to BMAD v7 or switch workspaces in Settings / Initiatives.</div>
+      <strong>BMAD v6 project detected (${esc(project.workspacePath ?? '')})</strong>
+      <div class="field-desc">This plugin targets <strong>BMAD v7+</strong> ticket stores (<code>_bmad/config.toml</code> + <code>tickets.toml</code>). Upgrade the project to BMAD v7 or open another workspace below.</div>
+      ${renderWorkspaceFinderBox({ heading: 'Switch or Scan for BMAD v7+ Projects', compact: true })}
     </div>`
   } else if (project.version === 'none' && state.tab !== 'settings' && state.tab !== 'initiatives') {
     bodyHtml = `<div class="empty-box">
-      <strong>No BMAD v7+ project selected yet</strong>
-      <div class="field-desc">Open any conversation inside a BMAD v7+ workspace (auto-discovered via <code>SessionStart</code> hook) or add a workspace path below.</div>
-      <div style="display:flex;gap:6px;flex-wrap:wrap">
-        <input type="text" class="text-input" style="flex:1;min-width:200px" placeholder="/absolute/path/to/bmad-project" data-ws-input value="${esc(state.addWsDraft)}" />
-        <button type="button" class="btn btn-primary" data-add-ws="1">Open Workspace</button>
-      </div>
+      <strong>${project.workspacePath ? `No BMAD v7+ store found in ${esc(project.workspaceName)}` : 'No BMAD v7+ project selected yet'}</strong>
+      <div class="field-desc">${project.workspacePath
+        ? `Checked <code>${esc(project.workspacePath)}/_bmad/config.toml</code>. If your BMAD projects live in subfolders here, click <strong>Scan Folder</strong>, or enter a project path below.`
+        : 'Click <strong>Auto-Discover Antigravity Projects</strong> to scan your Antigravity projects, or enter a BMAD v7+ project path (or parent folder to scan) below.'}</div>
+      ${renderWorkspaceFinderBox({ heading: 'Workspace Path or Parent Folder', compact: true })}
     </div>`
   } else if (state.tab === 'status') {
     bodyHtml = renderStatusView(init, live, settings)
@@ -891,7 +1010,7 @@ function render() {
   } else if (state.tab === 'epics') {
     bodyHtml = renderEpicsView(init, live)
   } else if (state.tab === 'initiatives') {
-    bodyHtml = renderInitiativesView(project, portfolio)
+    bodyHtml = `${renderInitiativesView(project, portfolio)}<div class="card" style="margin-top:4px">${renderWorkspaceFinderBox({ heading: 'Add or Scan More BMAD Projects' })}</div>`
   } else if (state.tab === 'settings') {
     bodyHtml = renderSettingsView(settings)
   }
@@ -935,7 +1054,109 @@ function render() {
   </div>`
 }
 
-// Delegated event handling (clean, single attachment)
+async function handleOpenWorkspaceSubmit(rawVal) {
+  const val = String(rawVal ?? '').trim()
+  if (!val) {
+    state.wsActionError = 'Please enter a folder path (e.g. ~/projects/my-app).'
+    state.wsActionInfo = null
+    render()
+    return
+  }
+  state.wsActionBusy = true
+  state.wsActionError = null
+  state.wsActionInfo = null
+  render()
+  try {
+    const payload = await callAppTool('bmad_ui_select_workspace', { workspacePath: val, pin: true })
+    state.wsActionBusy = false
+    if (payload.project?.version === 'v7') {
+      state.addWsDraft = ''
+      state.wsActionError = null
+      state.wsActionInfo = null
+      applySnapshot(payload)
+      state.tab = 'status'
+      render()
+      showToast(`Opened ${payload.project.workspaceName}`)
+    } else if (payload.project?.version === 'v6') {
+      state.wsActionError = `Detected BMAD v6 in ${payload.project.workspacePath}. This plugin requires BMAD v7+.`
+      applySnapshot(payload)
+    } else {
+      state.wsActionError = `Opened ${payload.project?.workspacePath ?? val}, but no _bmad/config.toml (BMAD v7+) was found there. Click "Scan Folder" if your BMAD repos are in subfolders.`
+      applySnapshot(payload)
+    }
+  } catch (err) {
+    state.wsActionBusy = false
+    state.wsActionError = err instanceof Error ? err.message : String(err)
+    render()
+    showToast(state.wsActionError)
+  }
+}
+
+async function handleScanFolder(rawVal) {
+  const val = String(rawVal ?? '').trim()
+  if (!val) {
+    state.wsActionError = 'Enter a parent folder path to scan (e.g. ~/projects or ~/dev).'
+    state.wsActionInfo = null
+    render()
+    return
+  }
+  state.wsActionBusy = true
+  state.wsActionError = null
+  state.wsActionInfo = null
+  render()
+  try {
+    const payload = await callAppTool('bmad_ui_scan_folder', { folderPath: val })
+    state.wsActionBusy = false
+    const found = payload.folderScan?.found ?? []
+    const v7Count = found.filter((f) => f.bmadVersion === 'v7').length
+    if (v7Count > 0) {
+      state.addWsDraft = ''
+      state.wsActionError = null
+      state.wsActionInfo = `Found ${v7Count} BMAD v7+ project(s) in ${payload.folderScan.scannedDir}.`
+      applySnapshot(payload)
+      state.tab = v7Count > 1 ? 'initiatives' : 'status'
+      render()
+      showToast(`Found ${v7Count} BMAD v7+ project(s)`)
+    } else {
+      state.wsActionError = `Scanned ${payload.folderScan?.scannedDir ?? val} (3 levels deep) — no BMAD v7+ projects (_bmad/config.toml) found.`
+      applySnapshot(payload)
+    }
+  } catch (err) {
+    state.wsActionBusy = false
+    state.wsActionError = err instanceof Error ? err.message : String(err)
+    render()
+    showToast(state.wsActionError)
+  }
+}
+
+async function handleDiscoverProjects() {
+  state.wsActionBusy = true
+  state.wsActionError = null
+  state.wsActionInfo = null
+  render()
+  try {
+    const payload = await callAppTool('bmad_ui_discover_projects', {})
+    state.wsActionBusy = false
+    const count = payload.discovery?.discoveredCount ?? 0
+    if (count > 0) {
+      state.wsActionInfo = `Discovered ${count} BMAD project(s) from Antigravity.`
+      applySnapshot(payload)
+      if (payload.project?.version === 'v7') state.tab = 'status'
+      render()
+      showToast(`Discovered ${count} BMAD project(s)`)
+    } else {
+      state.wsActionInfo = 'No BMAD v7+ projects found in Antigravity project metadata yet. Paste your project or ~/projects parent folder above and click Open Workspace or Scan Folder.'
+      applySnapshot(payload)
+    }
+  } catch (err) {
+    state.wsActionBusy = false
+    state.wsActionError = err instanceof Error ? err.message : String(err)
+    render()
+    showToast(state.wsActionError)
+  }
+}
+
+// Delegated click handling
 document.addEventListener('click', (event) => {
   const target = event.target.closest('button, g[data-ticket-ref], [data-close-drawer]')
   if (!target) return
@@ -950,6 +1171,7 @@ document.addEventListener('click', (event) => {
   if (target.dataset.tab || target.dataset.jumpTab) {
     const nextTab = target.dataset.tab ?? target.dataset.jumpTab
     state.tab = nextTab
+    state.wsActionError = null
     render()
     document.getElementById(`tab-${nextTab}`)?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
     if (nextTab === 'initiatives') void pollNow({ quiet: true })
@@ -1022,15 +1244,17 @@ document.addEventListener('click', (event) => {
   if (target.dataset.selectInitiative) {
     const slug = target.dataset.selectInitiative
     void (async () => {
-      const res = await callAppTool('bmad_ui_select_initiative', {
-        workspacePath: state.snapshot?.project?.workspacePath,
-        initiative: slug,
-      })
-      if (res?.structuredContent) {
-        applySnapshot(res.structuredContent)
+      try {
+        const payload = await callAppTool('bmad_ui_select_initiative', {
+          workspacePath: state.snapshot?.project?.workspacePath,
+          initiative: slug,
+        })
+        applySnapshot(payload)
         state.tab = 'status'
         render()
         void syncModelContext(`User switched BMAD Sprint Board view to initiative "${slug}".`)
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err))
       }
     })()
     return
@@ -1039,11 +1263,14 @@ document.addEventListener('click', (event) => {
   if (target.dataset.selectWorkspace) {
     const ws = target.dataset.selectWorkspace
     void (async () => {
-      const res = await callAppTool('bmad_ui_select_workspace', { workspacePath: ws })
-      if (res?.structuredContent) {
-        applySnapshot(res.structuredContent)
+      try {
+        const payload = await callAppTool('bmad_ui_select_workspace', { workspacePath: ws })
+        state.wsActionError = null
+        applySnapshot(payload)
         state.tab = 'status'
         render()
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err))
       }
     })()
     return
@@ -1052,30 +1279,32 @@ document.addEventListener('click', (event) => {
   if (target.dataset.removeWorkspace) {
     const ws = target.dataset.removeWorkspace
     void (async () => {
-      const res = await callAppTool('bmad_ui_remove_workspace', { workspacePath: ws })
-      if (res?.structuredContent) applySnapshot(res.structuredContent)
+      try {
+        const payload = await callAppTool('bmad_ui_remove_workspace', { workspacePath: ws })
+        applySnapshot(payload)
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err))
+      }
     })()
     return
   }
 
   if (target.dataset.addWs) {
-    const input = document.querySelector('[data-ws-input]')
-    const val = (input?.value ?? state.addWsDraft).trim()
-    if (!val) return
-    void (async () => {
-      try {
-        const res = await callAppTool('bmad_ui_select_workspace', { workspacePath: val, pin: true })
-        if (res?.structuredContent) {
-          state.addWsDraft = ''
-          applySnapshot(res.structuredContent)
-          state.tab = 'status'
-          render()
-          showToast('Workspace added')
-        }
-      } catch (err) {
-        showToast(err instanceof Error ? err.message : String(err))
-      }
-    })()
+    const box = target.closest('[data-ws-form]')
+    const input = box?.querySelector('[data-ws-input]') ?? document.querySelector('[data-ws-input]')
+    void handleOpenWorkspaceSubmit(input?.value ?? state.addWsDraft)
+    return
+  }
+
+  if (target.dataset.scanFolder) {
+    const box = target.closest('[data-ws-form]')
+    const input = box?.querySelector('[data-ws-input]') ?? document.querySelector('[data-ws-input]')
+    void handleScanFolder(input?.value ?? state.addWsDraft)
+    return
+  }
+
+  if (target.dataset.discoverProjects) {
+    void handleDiscoverProjects()
     return
   }
 
@@ -1095,13 +1324,15 @@ document.addEventListener('change', (event) => {
   if (el.matches('[data-quick-init]')) {
     const slug = el.value
     void (async () => {
-      const res = await callAppTool('bmad_ui_select_initiative', {
-        workspacePath: state.snapshot?.project?.workspacePath,
-        initiative: slug,
-      })
-      if (res?.structuredContent) {
-        applySnapshot(res.structuredContent)
+      try {
+        const payload = await callAppTool('bmad_ui_select_initiative', {
+          workspacePath: state.snapshot?.project?.workspacePath,
+          initiative: slug,
+        })
+        applySnapshot(payload)
         void syncModelContext(`User switched BMAD Sprint Board view to initiative "${slug}".`)
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err))
       }
     })()
     return
@@ -1126,8 +1357,13 @@ document.addEventListener('input', (event) => {
   }
 })
 
-// Keyboard navigation for accessible tablist + Esc drawer close
+// Keyboard navigation for accessible tablist, Enter to open workspace, and Esc drawer close
 document.addEventListener('keydown', (event) => {
+  if (event.key === 'Enter' && event.target.matches?.('[data-ws-input]')) {
+    event.preventDefault()
+    void handleOpenWorkspaceSubmit(event.target.value ?? state.addWsDraft)
+    return
+  }
   if (event.key === 'Escape' && (state.selectedTicket || state.filePreview)) {
     state.selectedTicket = null
     state.filePreview = null
@@ -1151,9 +1387,9 @@ document.addEventListener('keydown', (event) => {
 
 async function saveSettingPatch(patch) {
   try {
-    const res = await callAppTool('bmad_ui_update_settings', patch)
-    if (res?.structuredContent?.settings && state.snapshot) {
-      state.snapshot.settings = res.structuredContent.settings
+    const payload = await callAppTool('bmad_ui_update_settings', patch)
+    if (payload?.settings && state.snapshot) {
+      state.snapshot.settings = payload.settings
       schedulePoll()
       render()
       showToast('Settings saved')
@@ -1180,8 +1416,9 @@ async function boot() {
   }
 
   app.ontoolresult = (result) => {
-    if (result?.structuredContent) {
-      applySnapshot(result.structuredContent)
+    const payload = extractPayload(result)
+    if (payload && payload.project) {
+      applySnapshot(payload)
     }
   }
 
@@ -1190,12 +1427,11 @@ async function boot() {
   }
 
   try {
-    await app.connect()
-    applyHostTheme(app.getHostContext())
+    await ensureConnected()
     // If launched manually with `{}` and no ontoolresult yet, fetch snapshot directly
     setTimeout(() => {
       if (!state.snapshot) void pollNow({ quiet: false })
-    }, 120)
+    }, 150)
   } catch (err) {
     state.loading = false
     state.error = `Could not connect to Antigravity MCP App host: ${err instanceof Error ? err.message : err}`

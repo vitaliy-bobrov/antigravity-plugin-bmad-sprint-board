@@ -3263,8 +3263,8 @@ var require_utils = __commonJS({
       }
       return ind;
     }
-    function removeDotSegments(path7) {
-      let input2 = path7;
+    function removeDotSegments(path8) {
+      let input2 = path8;
       const output2 = [];
       let nextSlash = -1;
       let len = 0;
@@ -3338,11 +3338,11 @@ var require_utils = __commonJS({
       }
       return output2.join("");
     }
-    function removeDotSegmentsRelative(path7) {
-      if (path7 === "" || path7[0] === "/") {
-        return removeDotSegments(path7);
+    function removeDotSegmentsRelative(path8) {
+      if (path8 === "" || path8[0] === "/") {
+        return removeDotSegments(path8);
       }
-      const segments = path7.split("/");
+      const segments = path8.split("/");
       const last = segments.length - 1;
       const output2 = [];
       let trailingDirectory = false;
@@ -3705,8 +3705,8 @@ var require_schemes = __commonJS({
       }
       if (wsComponent.resourceName) {
         const queryIndex = wsComponent.resourceName.indexOf("?");
-        const path7 = queryIndex === -1 ? wsComponent.resourceName : wsComponent.resourceName.slice(0, queryIndex);
-        wsComponent.path = path7 && path7 !== "/" ? path7 : void 0;
+        const path8 = queryIndex === -1 ? wsComponent.resourceName : wsComponent.resourceName.slice(0, queryIndex);
+        wsComponent.path = path8 && path8 !== "/" ? path8 : void 0;
         wsComponent.query = queryIndex === -1 ? void 0 : wsComponent.resourceName.slice(queryIndex + 1);
         wsComponent.resourceName = void 0;
       }
@@ -7243,12 +7243,12 @@ var require_dist = __commonJS({
         throw new Error(`Unknown format "${name}"`);
       return f;
     };
-    function addFormats(ajv, list, fs5, exportName) {
+    function addFormats(ajv, list, fs6, exportName) {
       var _a3;
       var _b;
       (_a3 = (_b = ajv.opts.code).formats) !== null && _a3 !== void 0 ? _a3 : _b.formats = (0, codegen_1._)`require("ajv-formats/dist/formats").${exportName}`;
       for (const f of list)
-        ajv.addFormat(f, fs5[f]);
+        ajv.addFormat(f, fs6[f]);
     }
     module.exports = exports = formatsPlugin;
     Object.defineProperty(exports, "__esModule", { value: true });
@@ -7257,9 +7257,9 @@ var require_dist = __commonJS({
 });
 
 // src/server/index.js
-import fs4 from "node:fs";
-import path6 from "node:path";
-import { fileURLToPath } from "node:url";
+import fs5 from "node:fs";
+import path7 from "node:path";
+import { fileURLToPath as fileURLToPath3 } from "node:url";
 
 // node_modules/zod/v3/helpers/util.js
 var util;
@@ -7635,8 +7635,8 @@ function getErrorMap() {
 
 // node_modules/zod/v3/helpers/parseUtil.js
 var makeIssue = (params) => {
-  const { data, path: path7, errorMaps, issueData } = params;
-  const fullPath = [...path7, ...issueData.path || []];
+  const { data, path: path8, errorMaps, issueData } = params;
+  const fullPath = [...path8, ...issueData.path || []];
   const fullIssue = {
     ...issueData,
     path: fullPath
@@ -7751,11 +7751,11 @@ var errorUtil;
 
 // node_modules/zod/v3/types.js
 var ParseInputLazyPath = class {
-  constructor(parent, value, path7, key) {
+  constructor(parent, value, path8, key) {
     this._cachedPath = [];
     this.parent = parent;
     this.data = value;
-    this._path = path7;
+    this._path = path8;
     this._key = key;
   }
   get path() {
@@ -11710,10 +11710,10 @@ function mergeDefs(...defs) {
 function cloneDef(schema) {
   return mergeDefs(schema._zod.def);
 }
-function getElementAtPath(obj, path7) {
-  if (!path7)
+function getElementAtPath(obj, path8) {
+  if (!path8)
     return obj;
-  return path7.reduce((acc, key) => acc?.[key], obj);
+  return path8.reduce((acc, key) => acc?.[key], obj);
 }
 function promiseAllObject(promisesObj) {
   const keys = Object.keys(promisesObj);
@@ -12053,11 +12053,11 @@ function explicitlyAborted(x, startIndex = 0) {
   }
   return false;
 }
-function prefixIssues(path7, issues) {
+function prefixIssues(path8, issues) {
   return issues.map((iss) => {
     var _a3;
     (_a3 = iss).path ?? (_a3.path = []);
-    iss.path.unshift(path7);
+    iss.path.unshift(path8);
     return iss;
   });
 }
@@ -12519,16 +12519,16 @@ function flattenError(error62, mapper = (issue2) => issue2.message) {
 }
 function formatError(error62, mapper = (issue2) => issue2.message) {
   const fieldErrors = { _errors: [] };
-  const processError = (error63, path7 = []) => {
+  const processError = (error63, path8 = []) => {
     for (const issue2 of error63.issues) {
       if (issue2.code === "invalid_union" && issue2.errors.length) {
-        issue2.errors.map((issues) => processError({ issues }, [...path7, ...issue2.path]));
+        issue2.errors.map((issues) => processError({ issues }, [...path8, ...issue2.path]));
       } else if (issue2.code === "invalid_key") {
-        processError({ issues: issue2.issues }, [...path7, ...issue2.path]);
+        processError({ issues: issue2.issues }, [...path8, ...issue2.path]);
       } else if (issue2.code === "invalid_element") {
-        processError({ issues: issue2.issues }, [...path7, ...issue2.path]);
+        processError({ issues: issue2.issues }, [...path8, ...issue2.path]);
       } else {
-        const fullpath = [...path7, ...issue2.path];
+        const fullpath = [...path8, ...issue2.path];
         if (fullpath.length === 0) {
           fieldErrors._errors.push(mapper(issue2));
         } else {
@@ -12567,17 +12567,17 @@ function formatError(error62, mapper = (issue2) => issue2.message) {
 }
 function treeifyError(error62, mapper = (issue2) => issue2.message) {
   const result = { errors: [] };
-  const processError = (error63, path7 = []) => {
+  const processError = (error63, path8 = []) => {
     var _a3;
     for (const issue2 of error63.issues) {
       if (issue2.code === "invalid_union" && issue2.errors.length) {
-        issue2.errors.map((issues) => processError({ issues }, [...path7, ...issue2.path]));
+        issue2.errors.map((issues) => processError({ issues }, [...path8, ...issue2.path]));
       } else if (issue2.code === "invalid_key") {
-        processError({ issues: issue2.issues }, [...path7, ...issue2.path]);
+        processError({ issues: issue2.issues }, [...path8, ...issue2.path]);
       } else if (issue2.code === "invalid_element") {
-        processError({ issues: issue2.issues }, [...path7, ...issue2.path]);
+        processError({ issues: issue2.issues }, [...path8, ...issue2.path]);
       } else {
-        const fullpath = [...path7, ...issue2.path];
+        const fullpath = [...path8, ...issue2.path];
         if (fullpath.length === 0) {
           result.errors.push(mapper(issue2));
           continue;
@@ -12616,8 +12616,8 @@ function treeifyError(error62, mapper = (issue2) => issue2.message) {
 }
 function toDotPath(_path) {
   const segs = [];
-  const path7 = _path.map((seg) => typeof seg === "object" ? seg.key : seg);
-  for (const seg of path7) {
+  const path8 = _path.map((seg) => typeof seg === "object" ? seg.key : seg);
+  for (const seg of path8) {
     if (typeof seg === "number")
       segs.push(`[${seg}]`);
     else if (typeof seg === "symbol")
@@ -28168,11 +28168,11 @@ function normalizeObjectSchema(schema) {
   }
   return void 0;
 }
-function getDotPath(path7) {
-  if (path7.length === 0) {
+function getDotPath(path8) {
+  if (path8.length === 0) {
     return "object root";
   }
-  return path7.reduce((acc, seg, index) => {
+  return path8.reduce((acc, seg, index) => {
     if (index === 0) {
       return String(seg);
     }
@@ -30399,13 +30399,13 @@ function resolveRef(ref, ctx) {
   if (!ref.startsWith("#")) {
     throw new Error("External $ref is not supported, only local refs (#/...) are allowed");
   }
-  const path7 = ref.slice(1).split("/").filter(Boolean);
-  if (path7.length === 0) {
+  const path8 = ref.slice(1).split("/").filter(Boolean);
+  if (path8.length === 0) {
     return ctx.rootSchema;
   }
   const defsKey = ctx.version === "draft-2020-12" ? "$defs" : "definitions";
-  if (path7[0] === defsKey) {
-    const key = path7[1] === void 0 ? void 0 : decodeJSONPointerSegment(path7[1]);
+  if (path8[0] === defsKey) {
+    const key = path8[1] === void 0 ? void 0 : decodeJSONPointerSegment(path8[1]);
     if (!key || !ctx.defs[key]) {
       throw new Error(`Reference not found: ${ref}`);
     }
@@ -36741,9 +36741,9 @@ function decodeArray(text) {
   const decoded = items.map((item) => decode3(item.trim()));
   return decoded.some((item) => item === void 0) ? void 0 : decoded;
 }
-function tableAt(root, path7) {
+function tableAt(root, path8) {
   let node2 = root;
-  for (const part of path7.split(".")) {
+  for (const part of path8.split(".")) {
     const key = part.trim().replace(/^["']|["']$/g, "");
     if (typeof node2[key] !== "object" || node2[key] === null || Array.isArray(node2[key])) {
       node2[key] = {};
@@ -36760,8 +36760,8 @@ function parseToml(text) {
     if (line === "") continue;
     const arrayHeader = /^\[\[\s*([A-Za-z0-9_."'\s-]+?)\s*\]\]$/.exec(line);
     if (arrayHeader !== null) {
-      const path7 = arrayHeader[1];
-      const parts = path7.split(".");
+      const path8 = arrayHeader[1];
+      const parts = path8.split(".");
       const name = parts.pop().trim().replace(/^["']|["']$/g, "");
       const parent = parts.length === 0 ? root : tableAt(root, parts.join("."));
       if (!Array.isArray(parent[name])) parent[name] = [];
@@ -36972,10 +36972,10 @@ function readStoryIndex(text) {
     refine: row.refine === true
   }));
 }
-function readLeaf(text, path7) {
+function readLeaf(text, path8) {
   const { data } = readFrontmatter(text);
   return {
-    path: path7,
+    path: path8,
     id: idOf(data, "id"),
     type: stringOf(data, "type"),
     title: stringOf(data, "title"),
@@ -36995,10 +36995,10 @@ function classify(text) {
   if (idOf(data, "ticket") !== null) return "plan";
   return "other";
 }
-function readPlan(text, path7) {
+function readPlan(text, path8) {
   const { data, body } = readFrontmatter(text);
   return {
-    path: path7,
+    path: path8,
     // Review patches a build wrote down and never ticked off. Counting them is
     // the whole of B3: a ticked box is a patch that was applied.
     openPatches: (body.match(/^[ \t]*[-*][ \t]+\[[ \t]\][ \t]+\[Review\]\[Patch\]/gm) ?? []).length,
@@ -37259,7 +37259,7 @@ function buildInitiative({ slug, dir, ticket, deferred, ux, epics, unreadable = 
     };
     const tickets = entries.map(build);
     for (const ticket2 of tickets) {
-      ticket2.text = [ticket2.leaf?.path, ticket2.plan?.path].filter((path7) => path7 !== void 0 && path7 !== null).map((path7) => textByPath.get(path7) ?? "").join("\n");
+      ticket2.text = [ticket2.leaf?.path, ticket2.plan?.path].filter((path8) => path8 !== void 0 && path8 !== null).map((path8) => textByPath.get(path8) ?? "").join("\n");
     }
     for (const leaf of leaves) {
       if (usedLeaves.has(leaf.path) || leaf.id === null) continue;
@@ -37497,7 +37497,7 @@ function detectInitiative(initiative) {
     const unsliced = detectUnslicedEpic(epic);
     if (unsliced !== null) gaps.push(unsliced);
   }
-  const ignored = initiative.epics.flatMap((epic) => epic.ignored.map((path7) => ({ epic, path: path7 })));
+  const ignored = initiative.epics.flatMap((epic) => epic.ignored.map((path8) => ({ epic, path: path8 })));
   if (ignored.length > 0) {
     const example = ignored[0];
     gaps.push(gap({
@@ -37642,16 +37642,16 @@ async function mapLimit(items, limit, mapper) {
 function join(dir, name) {
   return dir === "" ? name : `${dir.replace(/\/+$/, "")}/${name}`;
 }
-async function tryRead(io, path7, signal) {
+async function tryRead(io, path8, signal) {
   try {
-    return await io.read(path7, signal);
+    return await io.read(path8, signal);
   } catch {
     return null;
   }
 }
-async function tryList(io, path7, signal) {
+async function tryList(io, path8, signal) {
   try {
-    return await io.list(path7, signal);
+    return await io.list(path8, signal);
   } catch {
     return [];
   }
@@ -37665,13 +37665,13 @@ async function readEpic(io, initiativeDir, row, signal, unreadable) {
   ]);
   const names = listing.filter((entry) => entry.type === "file" && entry.name.endsWith(".md")).map((entry) => entry.name).sort();
   const files = await mapLimit(names, READ_CONCURRENCY, async (name) => {
-    const path7 = join(join(folder, "tickets"), name);
-    const text = await tryRead(io, path7, signal);
+    const path8 = join(join(folder, "tickets"), name);
+    const text = await tryRead(io, path8, signal);
     if (text === null) {
-      unreadable.push({ path: path7, error: "listed but unreadable" });
+      unreadable.push({ path: path8, error: "listed but unreadable" });
       return null;
     }
-    return { path: path7, text };
+    return { path: path8, text };
   });
   return { ...row, folder, ticket, storyIndex, files: files.filter(Boolean) };
 }
@@ -37726,7 +37726,7 @@ async function readProgram(io, outputFolder, name, signal, unreadable) {
 async function scanProject(io, signal) {
   const unreadable = [];
   const layers = await Promise.all(
-    CONFIG_LAYERS.map((path7) => tryRead(io, path7, signal))
+    CONFIG_LAYERS.map((path8) => tryRead(io, path8, signal))
   );
   const config2 = resolveConfig(layers);
   const hasBmad = await io.stat("_bmad/config.toml", signal).then((r) => r.ok).catch(() => false);
@@ -38124,6 +38124,7 @@ function formatTextReport(project, initiativeSlug = null) {
 import fs2 from "node:fs";
 import os from "node:os";
 import path3 from "node:path";
+import { fileURLToPath } from "node:url";
 var DEFAULT_SETTINGS = Object.freeze({
   hooks: {
     trackWorkspaceOnSessionStart: true,
@@ -38159,10 +38160,37 @@ var VALID_GUARDRAILS = /* @__PURE__ */ new Set(["off", "warn", "enforce"]);
 var VALID_ASK_MODES = /* @__PURE__ */ new Set(["current", "new", "copy"]);
 var VALID_GRAPH_FILTERS = /* @__PURE__ */ new Set(["all", "active", "open"]);
 var VALID_CHECKS = /* @__PURE__ */ new Set(["REQ", "B1", "B3", "U1", "U2", "E2", "C1", "C2", "L2", "L3", "L4"]);
+function expandUserPath(rawPath) {
+  if (typeof rawPath !== "string") return "";
+  let s = rawPath.trim();
+  if (s.startsWith('"') && s.endsWith('"') || s.startsWith("'") && s.endsWith("'")) {
+    s = s.slice(1, -1).trim();
+  }
+  if (!s) return "";
+  if (s.startsWith("file://")) {
+    try {
+      return path3.resolve(fileURLToPath(s));
+    } catch {
+      return s;
+    }
+  }
+  if (s === "~") return os.homedir();
+  if (s.startsWith("~/") || s.startsWith("~\\")) {
+    return path3.resolve(path3.join(os.homedir(), s.slice(2)));
+  }
+  return path3.resolve(s);
+}
+function isUnexpandedPlaceholder(value) {
+  return !value || value.includes("${");
+}
 function resolveDataDir(explicitDir = null) {
-  if (explicitDir && explicitDir.trim()) return path3.resolve(explicitDir.trim());
-  if (process.env.PLUGIN_DATA && process.env.PLUGIN_DATA.trim()) {
-    return path3.resolve(process.env.PLUGIN_DATA.trim());
+  const cleanedExplicit = typeof explicitDir === "string" ? explicitDir.trim() : "";
+  if (cleanedExplicit && !isUnexpandedPlaceholder(cleanedExplicit)) {
+    return expandUserPath(cleanedExplicit);
+  }
+  const envDir = typeof process.env.PLUGIN_DATA === "string" ? process.env.PLUGIN_DATA.trim() : "";
+  if (envDir && !isUnexpandedPlaceholder(envDir)) {
+    return expandUserPath(envDir);
   }
   return path3.join(os.homedir(), ".gemini", "antigravity", "plugin_data", "bmad-sprint-board");
 }
@@ -38326,9 +38354,9 @@ function listKnownWorkspaces(settings) {
 }
 
 // src/server/workspace.js
-import fs3 from "node:fs/promises";
+import fs4 from "node:fs/promises";
 import fsSync from "node:fs";
-import path5 from "node:path";
+import path6 from "node:path";
 
 // src/state/activity.js
 import path4 from "node:path";
@@ -38480,8 +38508,267 @@ function computeLiveOverlay(activityState, initiative, {
   };
 }
 
+// src/server/discovery.js
+import fs3 from "node:fs";
+import os2 from "node:os";
+import path5 from "node:path";
+import { fileURLToPath as fileURLToPath2 } from "node:url";
+var SKIP_DIRS = /* @__PURE__ */ new Set([
+  "node_modules",
+  ".git",
+  ".hg",
+  ".svn",
+  "dist",
+  "build",
+  "out",
+  "target",
+  "vendor",
+  ".venv",
+  "venv",
+  "__pycache__",
+  ".next",
+  ".nuxt",
+  ".cache",
+  "Library",
+  "Applications"
+]);
+function tryFileUriToPath(raw) {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith("file://")) {
+    try {
+      return path5.resolve(fileURLToPath2(trimmed));
+    } catch {
+      return null;
+    }
+  }
+  if (path5.isAbsolute(trimmed)) {
+    return path5.resolve(trimmed);
+  }
+  return null;
+}
+function isExistingDir(dirPath) {
+  try {
+    return fs3.statSync(dirPath).isDirectory();
+  } catch {
+    return false;
+  }
+}
+function detectBmadQuick(dirPath) {
+  try {
+    const configPath = path5.join(dirPath, "_bmad", "config.toml");
+    if (fs3.existsSync(configPath) && fs3.statSync(configPath).isFile()) {
+      const text = fs3.readFileSync(configPath, "utf8");
+      if (/output_folder\s*=/.test(text)) return "v7";
+      for (const rel of ["_bmad/custom/config.toml", "_bmad/custom/config.user.toml"]) {
+        const p = path5.join(dirPath, rel);
+        if (fs3.existsSync(p) && /output_folder\s*=/.test(fs3.readFileSync(p, "utf8"))) {
+          return "v7";
+        }
+      }
+      return "v6";
+    }
+    const v6Sprint = path5.join(dirPath, "_bmad-output", "implementation-artifacts", "sprint-status.yaml");
+    if (fs3.existsSync(v6Sprint)) return "v6";
+  } catch {
+  }
+  return "none";
+}
+function extractPathsFromJson(value, out, depth = 0) {
+  if (depth > 8 || value == null) return;
+  if (typeof value === "string") {
+    const candidate = tryFileUriToPath(value);
+    if (candidate && isExistingDir(candidate)) {
+      out.add(candidate);
+    }
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) extractPathsFromJson(item, out, depth + 1);
+    return;
+  }
+  if (typeof value === "object") {
+    for (const [k, v] of Object.entries(value)) {
+      const fromKey = tryFileUriToPath(k);
+      if (fromKey && isExistingDir(fromKey)) out.add(fromKey);
+      extractPathsFromJson(v, out, depth + 1);
+    }
+  }
+}
+function discoverFromProjectConfigs(geminiDir, out) {
+  const projectsDir = path5.join(geminiDir, "config", "projects");
+  if (!isExistingDir(projectsDir)) return;
+  try {
+    const entries = fs3.readdirSync(projectsDir, { withFileTypes: true });
+    for (const entry of entries) {
+      if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
+      try {
+        const parsed = JSON.parse(fs3.readFileSync(path5.join(projectsDir, entry.name), "utf8"));
+        extractPathsFromJson(parsed, out);
+      } catch {
+      }
+    }
+  } catch {
+  }
+}
+function discoverFromCliMetadataCache(geminiDir, out) {
+  const cacheFile = path5.join(geminiDir, "antigravity-cli", "cache", "conversation_metadata.json");
+  try {
+    if (!fs3.existsSync(cacheFile)) return;
+    const parsed = JSON.parse(fs3.readFileSync(cacheFile, "utf8"));
+    extractPathsFromJson(parsed, out);
+  } catch {
+  }
+}
+function defaultAppSupportDirs() {
+  const home = os2.homedir();
+  const dirs = [];
+  if (process.platform === "darwin") {
+    dirs.push(path5.join(home, "Library", "Application Support", "Antigravity"));
+  } else if (process.platform === "win32") {
+    if (process.env.APPDATA) dirs.push(path5.join(process.env.APPDATA, "Antigravity"));
+  } else {
+    dirs.push(path5.join(home, ".config", "Antigravity"));
+  }
+  return dirs;
+}
+async function discoverFromAppGlobalStorage(appDirs, out) {
+  for (const appDir of appDirs) {
+    const globalStorage = path5.join(appDir, "User", "globalStorage");
+    if (!isExistingDir(globalStorage)) continue;
+    const storageJson = path5.join(globalStorage, "storage.json");
+    try {
+      if (fs3.existsSync(storageJson)) {
+        const parsed = JSON.parse(fs3.readFileSync(storageJson, "utf8"));
+        extractPathsFromJson(parsed, out);
+      }
+    } catch {
+    }
+    const stateDb = path5.join(globalStorage, "state.vscdb");
+    if (fs3.existsSync(stateDb)) {
+      try {
+        const sqlite = await import("node:sqlite");
+        const DatabaseSync = sqlite.DatabaseSync;
+        if (DatabaseSync) {
+          const db = new DatabaseSync(stateDb, { readOnly: true });
+          try {
+            const row = db.prepare(
+              "SELECT value FROM ItemTable WHERE key = 'history.recentlyOpenedPathsList' LIMIT 1"
+            ).get();
+            if (typeof row?.value === "string" && row.value.trim()) {
+              extractPathsFromJson(JSON.parse(row.value), out);
+            }
+          } finally {
+            db.close();
+          }
+        }
+      } catch {
+      }
+    }
+  }
+}
+async function discoverFromConversationDb(dbPath, out) {
+  if (!fs3.existsSync(dbPath)) return;
+  try {
+    const sqlite = await import("node:sqlite");
+    const DatabaseSync = sqlite.DatabaseSync;
+    if (!DatabaseSync) return;
+    const db = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      const rows = db.prepare(
+        "SELECT workspace_uris FROM conversation_summaries WHERE workspace_uris IS NOT NULL ORDER BY rowid DESC LIMIT 200"
+      ).all();
+      for (const row of rows) {
+        const raw = row?.workspace_uris;
+        if (typeof raw !== "string" || !raw.trim()) continue;
+        try {
+          const parsed = JSON.parse(raw);
+          extractPathsFromJson(parsed, out);
+        } catch {
+          const single = tryFileUriToPath(raw);
+          if (single && isExistingDir(single)) out.add(single);
+        }
+      }
+    } finally {
+      db.close();
+    }
+  } catch {
+  }
+}
+async function discoverAntigravityWorkspaces(options = {}) {
+  const geminiDir = options.geminiDir ? path5.resolve(options.geminiDir) : path5.join(os2.homedir(), ".gemini");
+  const appDirs = Array.isArray(options.appSupportDirs) ? options.appSupportDirs : options.geminiDir ? [] : defaultAppSupportDirs();
+  const candidates = /* @__PURE__ */ new Set();
+  discoverFromProjectConfigs(geminiDir, candidates);
+  discoverFromCliMetadataCache(geminiDir, candidates);
+  await discoverFromConversationDb(path5.join(geminiDir, "antigravity", "conversation_summaries.db"), candidates);
+  await discoverFromConversationDb(path5.join(geminiDir, "antigravity-cli", "conversation_summaries.db"), candidates);
+  await discoverFromAppGlobalStorage(appDirs, candidates);
+  const found = [];
+  for (const dirPath of candidates) {
+    const bmadVersion = detectBmadQuick(dirPath);
+    if (bmadVersion !== "none") {
+      found.push({
+        path: dirPath,
+        name: path5.basename(dirPath),
+        bmadVersion,
+        source: "antigravity"
+      });
+    }
+  }
+  found.sort((a, b) => {
+    if (a.bmadVersion !== b.bmadVersion) return a.bmadVersion === "v7" ? -1 : 1;
+    return a.name.localeCompare(b.name);
+  });
+  return found;
+}
+function scanDirectoryForBmad(rootDir, { maxDepth = 3, maxResults = 30 } = {}) {
+  const start = path5.resolve(rootDir);
+  if (!isExistingDir(start)) {
+    throw new Error(`Directory not found: ${start}`);
+  }
+  const found = [];
+  const queue = [{ dir: start, depth: 0 }];
+  const visited = /* @__PURE__ */ new Set();
+  while (queue.length > 0 && found.length < maxResults) {
+    const { dir, depth } = queue.shift();
+    if (visited.has(dir)) continue;
+    visited.add(dir);
+    const version2 = detectBmadQuick(dir);
+    if (version2 !== "none") {
+      found.push({
+        path: dir,
+        name: path5.basename(dir),
+        bmadVersion: version2,
+        source: "scan"
+      });
+      if (depth > 0) continue;
+    }
+    if (depth >= maxDepth) continue;
+    let entries = [];
+    try {
+      entries = fs3.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      if (entry.name.startsWith(".") || SKIP_DIRS.has(entry.name)) continue;
+      queue.push({ dir: path5.join(dir, entry.name), depth: depth + 1 });
+    }
+  }
+  found.sort((a, b) => {
+    if (a.bmadVersion !== b.bmadVersion) return a.bmadVersion === "v7" ? -1 : 1;
+    return a.name.localeCompare(b.name);
+  });
+  return found;
+}
+
 // src/server/workspace.js
 var MAX_PREVIEW_BYTES = 64 * 1024;
+var DISCOVERY_TTL_MS = 15e3;
+var lastDiscoveryByDataDir = /* @__PURE__ */ new Map();
 function existsDirSync(p) {
   try {
     return fsSync.statSync(p).isDirectory();
@@ -38489,23 +38776,74 @@ function existsDirSync(p) {
     return false;
   }
 }
+async function syncDiscoveredWorkspaces(dataDir, {
+  force = false,
+  mcpRoots = [],
+  geminiDir = void 0
+} = {}) {
+  const cacheKey = `${dataDir}::${geminiDir ?? ""}`;
+  const now = Date.now();
+  if (!force && now - (lastDiscoveryByDataDir.get(cacheKey) ?? 0) < DISCOVERY_TTL_MS) {
+    return { discoveredCount: 0, found: [] };
+  }
+  lastDiscoveryByDataDir.set(cacheKey, now);
+  const found = await discoverAntigravityWorkspaces({ geminiDir });
+  const extraCandidates = [...mcpRoots ?? []];
+  if (existsDirSync(process.cwd())) extraCandidates.push(process.cwd());
+  const seen = new Set(found.map((f) => path6.resolve(f.path)));
+  for (const raw of extraCandidates) {
+    const abs = expandUserPath(raw);
+    if (!abs || seen.has(abs) || !existsDirSync(abs)) continue;
+    const ver = detectBmadQuick(abs);
+    if (ver !== "none") {
+      seen.add(abs);
+      found.push({ path: abs, name: path6.basename(abs), bmadVersion: ver, source: "root" });
+    }
+  }
+  for (const item of found) {
+    recordWorkspace(dataDir, item.path, {
+      bmadVersion: item.bmadVersion,
+      selectIfEmpty: item.bmadVersion === "v7"
+    });
+  }
+  return { discoveredCount: found.length, found };
+}
+function scanAndRegisterFolder(dataDir, rawFolderPath, { maxDepth = 3 } = {}) {
+  const expanded = expandUserPath(rawFolderPath);
+  if (!expanded) throw new Error("Please enter a folder path to scan.");
+  const found = scanDirectoryForBmad(expanded, { maxDepth });
+  for (const item of found) {
+    recordWorkspace(dataDir, item.path, {
+      bmadVersion: item.bmadVersion,
+      selectIfEmpty: false
+    });
+  }
+  const firstV7 = found.find((f) => f.bmadVersion === "v7") ?? found[0] ?? null;
+  if (firstV7) {
+    updateSettings(dataDir, { workspaces: { selectedWorkspace: firstV7.path } });
+  }
+  return { scannedDir: expanded, found, selected: firstV7?.path ?? null };
+}
 function resolveWorkspacePath(explicitPath, settings, mcpRoots = []) {
   if (explicitPath && typeof explicitPath === "string" && explicitPath.trim()) {
-    const abs = path5.resolve(explicitPath.trim());
-    if (existsDirSync(abs)) return abs;
+    const abs = expandUserPath(explicitPath);
+    if (abs && existsDirSync(abs)) return abs;
   }
   if (settings.workspaces.selectedWorkspace && existsDirSync(settings.workspaces.selectedWorkspace)) {
     return settings.workspaces.selectedWorkspace;
   }
   const known = listKnownWorkspaces(settings);
+  const preferred = known.find((ws) => ws.bmadVersion === "v7" && existsDirSync(ws.path));
+  if (preferred) return preferred.path;
   for (const ws of known) {
     if (existsDirSync(ws.path)) return ws.path;
   }
   for (const root of mcpRoots ?? []) {
-    if (root && existsDirSync(root)) return path5.resolve(root);
+    const abs = expandUserPath(root);
+    if (abs && existsDirSync(abs) && detectBmadQuick(abs) !== "none") return abs;
   }
   const cwd = process.cwd();
-  if (fsSync.existsSync(path5.join(cwd, "_bmad", "config.toml"))) {
+  if (detectBmadQuick(cwd) !== "none") {
     return cwd;
   }
   return null;
@@ -38516,8 +38854,15 @@ async function loadBoardSnapshot({
   initiativeSlug = null,
   view = null,
   mcpRoots = [],
-  includePortfolio = true
+  includePortfolio = true,
+  forceDiscover = false,
+  geminiDir = void 0
 } = {}) {
+  await syncDiscoveredWorkspaces(dataDir, {
+    force: forceDiscover,
+    mcpRoots,
+    geminiDir
+  });
   let settings = loadSettings(dataDir);
   const resolvedWs = resolveWorkspacePath(workspacePath, settings, mcpRoots);
   let project = null;
@@ -38532,7 +38877,8 @@ async function loadBoardSnapshot({
         selectIfEmpty: true
       });
     }
-    if (workspacePath && path5.resolve(workspacePath) === resolvedWs) {
+    const expandedExplicit = workspacePath ? expandUserPath(workspacePath) : null;
+    if (expandedExplicit && expandedExplicit === resolvedWs) {
       settings = updateSettings(dataDir, {
         workspaces: {
           selectedWorkspace: resolvedWs,
@@ -38584,15 +38930,15 @@ async function loadBoardSnapshot({
   };
 }
 async function loadPortfolioSummaries(settings, globalLive, currentWs, currentProject) {
-  const known = listKnownWorkspaces(settings).slice(0, 12);
+  const known = listKnownWorkspaces(settings).slice(0, 20);
   const activeByWs = /* @__PURE__ */ new Map();
   for (const ag of globalLive.agents) {
     if (!ag.active || !ag.workspacePath) continue;
-    const key = path5.resolve(ag.workspacePath);
+    const key = path6.resolve(ag.workspacePath);
     activeByWs.set(key, (activeByWs.get(key) ?? 0) + 1);
   }
   const results = await Promise.all(known.map(async (ws) => {
-    const abs = path5.resolve(ws.path);
+    const abs = path6.resolve(ws.path);
     const exists = existsDirSync(abs);
     const activeAgents = activeByWs.get(abs) ?? 0;
     if (!exists) {
@@ -38652,16 +38998,16 @@ async function loadPortfolioSummaries(settings, globalLive, currentWs, currentPr
 }
 async function readSafeFilePreview(workspacePath, relOrAbsPath) {
   if (!workspacePath) throw new Error("No workspace selected.");
-  const root = await fs3.realpath(path5.resolve(workspacePath));
-  const candidate = path5.isAbsolute(relOrAbsPath) ? path5.resolve(relOrAbsPath) : path5.resolve(root, relOrAbsPath);
-  const resolved = await fs3.realpath(candidate);
-  const rel = path5.relative(root, resolved);
-  if (rel.startsWith("..") || path5.isAbsolute(rel)) {
+  const root = await fs4.realpath(expandUserPath(workspacePath));
+  const candidate = path6.isAbsolute(relOrAbsPath) ? path6.resolve(relOrAbsPath) : path6.resolve(root, relOrAbsPath);
+  const resolved = await fs4.realpath(candidate);
+  const rel = path6.relative(root, resolved);
+  if (rel.startsWith("..") || path6.isAbsolute(rel)) {
     throw new Error("Access denied: file is outside the selected workspace.");
   }
-  const stat = await fs3.stat(resolved);
+  const stat = await fs4.stat(resolved);
   if (!stat.isFile()) throw new Error("Target is not a file.");
-  const fh = await fs3.open(resolved, "r");
+  const fh = await fs4.open(resolved, "r");
   try {
     const buf = Buffer.alloc(Math.min(stat.size, MAX_PREVIEW_BYTES));
     const { bytesRead } = await fh.read(buf, 0, buf.length, 0);
@@ -38679,13 +39025,27 @@ async function readSafeFilePreview(workspacePath, relOrAbsPath) {
 }
 
 // src/server/index.js
-var __dirname = path6.dirname(fileURLToPath(import.meta.url));
+var __dirname = path7.dirname(fileURLToPath3(import.meta.url));
 var BOARD_UI_URI = "ui://bmad-sprint-board/board.html";
 var INLINE_UI_URI = "ui://bmad-sprint-board/inline-card.html";
+function uiOk(payload) {
+  return {
+    content: [{ type: "text", text: JSON.stringify(payload) }],
+    structuredContent: payload
+  };
+}
+function uiFail(message) {
+  return {
+    isError: true,
+    content: [{ type: "text", text: message }],
+    structuredContent: { error: message }
+  };
+}
 function parseCliArgs(argv) {
   let dataDir = null;
   let uiDir = null;
   let defaultWorkspace = null;
+  let geminiDir = void 0;
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === "--data-dir" && argv[i + 1]) {
@@ -38700,24 +39060,29 @@ function parseCliArgs(argv) {
       defaultWorkspace = argv[++i];
     } else if (arg.startsWith("--workspace=")) {
       defaultWorkspace = arg.slice("--workspace=".length);
+    } else if (arg === "--gemini-dir" && argv[i + 1]) {
+      geminiDir = argv[++i];
+    } else if (arg.startsWith("--gemini-dir=")) {
+      geminiDir = arg.slice("--gemini-dir=".length);
     }
   }
   return {
     dataDir: resolveDataDir(dataDir),
     uiDir,
-    defaultWorkspace
+    defaultWorkspace,
+    geminiDir
   };
 }
 function readBundledHtml(filename, explicitUiDir) {
   const candidates = [
-    explicitUiDir ? path6.resolve(explicitUiDir, filename) : null,
-    path6.resolve(__dirname, filename),
-    path6.resolve(__dirname, "../dist", filename),
-    path6.resolve(__dirname, "../../dist", filename)
+    explicitUiDir ? path7.resolve(explicitUiDir, filename) : null,
+    path7.resolve(__dirname, filename),
+    path7.resolve(__dirname, "../dist", filename),
+    path7.resolve(__dirname, "../../dist", filename)
   ].filter(Boolean);
   for (const candidate of candidates) {
-    if (fs4.existsSync(candidate)) {
-      return fs4.readFileSync(candidate, "utf8");
+    if (fs5.existsSync(candidate)) {
+      return fs5.readFileSync(candidate, "utf8");
     }
   }
   throw new Error(`UI bundle "${filename}" not found. Run "npm run build" first.`);
@@ -38781,7 +39146,8 @@ function createBmadServer(options = {}) {
   const opts = {
     dataDir: resolveDataDir(options.dataDir),
     uiDir: options.uiDir ?? null,
-    defaultWorkspace: options.defaultWorkspace ?? null
+    defaultWorkspace: options.defaultWorkspace ?? null,
+    geminiDir: options.geminiDir ?? void 0
   };
   const server = new McpServer({
     name: "bmad-sprint-board",
@@ -38794,7 +39160,7 @@ function createBmadServer(options = {}) {
       if (!caps?.roots) return cachedRoots;
       const res = await server.server.listRoots?.();
       if (Array.isArray(res?.roots)) {
-        cachedRoots = res.roots.map((r) => r.uri).filter((u) => typeof u === "string" && u.startsWith("file://")).map((u) => decodeURIComponent(new URL(u).pathname));
+        cachedRoots = res.roots.map((r) => r.uri).filter((u) => typeof u === "string" && u.startsWith("file://")).map((u) => expandUserPath(u));
       }
     } catch {
     }
@@ -38857,7 +39223,7 @@ function createBmadServer(options = {}) {
       title: "BMAD Sprint Board",
       description: "Open or refresh the interactive BMAD v7+ Sprint Board (Status, Live Agent Execution Graph, Kanban, Requirements, Epics, Portfolio, Settings) in the Antigravity side panel or full-page sidebar. Read-only on BMAD files.",
       inputSchema: {
-        workspacePath: external_exports.string().optional().describe("Absolute path to a BMAD v7+ project workspace. Optional: auto-resolves active workspace."),
+        workspacePath: external_exports.string().optional().describe("Path to a BMAD v7+ project workspace (supports ~). Optional: auto-discovers from Antigravity projects."),
         initiative: external_exports.string().optional().describe("Optional initiative slug to view (local selection only; does not modify BMAD config)."),
         view: external_exports.enum(["status", "live", "kanban", "requirements", "epics", "initiatives", "settings"]).optional().describe("Optional initial tab to open.")
       },
@@ -38880,7 +39246,8 @@ function createBmadServer(options = {}) {
         initiativeSlug: args.initiative ?? null,
         view: args.view ?? null,
         mcpRoots: roots,
-        includePortfolio: true
+        includePortfolio: true,
+        geminiDir: opts.geminiDir
       });
       return {
         content: [{ type: "text", text: formatTextReport(snapshot.project, args.initiative ?? null) }],
@@ -38910,7 +39277,8 @@ function createBmadServer(options = {}) {
         workspacePath: args.workspacePath ?? opts.defaultWorkspace,
         initiativeSlug: args.initiative ?? null,
         mcpRoots: roots,
-        includePortfolio: false
+        includePortfolio: false,
+        geminiDir: opts.geminiDir
       });
       return {
         content: [{ type: "text", text: formatTextReport(snapshot.project, args.initiative ?? null) }],
@@ -38956,7 +39324,8 @@ function createBmadServer(options = {}) {
         workspacePath: args.workspacePath ?? opts.defaultWorkspace,
         initiativeSlug: args.initiative ?? null,
         mcpRoots: roots,
-        includePortfolio: false
+        includePortfolio: false,
+        geminiDir: opts.geminiDir
       });
       const init = snapshot.selectedInitiative;
       const gaps = (init?.gaps ?? []).filter((g) => {
@@ -38994,7 +39363,8 @@ function createBmadServer(options = {}) {
         workspacePath: args.workspacePath ?? opts.defaultWorkspace,
         initiativeSlug: args.initiative ?? null,
         mcpRoots: roots,
-        includePortfolio: false
+        includePortfolio: false,
+        geminiDir: opts.geminiDir
       });
       const init = snapshot.selectedInitiative;
       const next = init?.next ?? null;
@@ -39032,7 +39402,8 @@ Currently worked on by: ${activeOnNext.map((a) => a.name).join(", ")}` : "") : `
         workspacePath: args.workspacePath ?? opts.defaultWorkspace,
         initiativeSlug: args.initiative ?? null,
         mcpRoots: roots,
-        includePortfolio: false
+        includePortfolio: false,
+        geminiDir: opts.geminiDir
       });
       const init = snapshot.selectedInitiative;
       if (!init) {
@@ -39072,7 +39443,8 @@ Currently worked on by: ${activeOnNext.map((a) => a.name).join(", ")}` : "") : `
         workspacePath: args.workspacePath ?? opts.defaultWorkspace,
         initiativeSlug: args.initiative ?? null,
         mcpRoots: roots,
-        includePortfolio: false
+        includePortfolio: false,
+        geminiDir: opts.geminiDir
       });
       return {
         content: [{ type: "text", text: formatLiveText(snapshot) }],
@@ -39101,18 +39473,83 @@ Currently worked on by: ${activeOnNext.map((a) => a.name).join(", ")}` : "") : `
         _meta: { ui: { visibility: ["app"] } }
       },
       async (args = {}) => {
-        const roots = await refreshMcpRoots();
-        const snapshot = await loadBoardSnapshot({
-          dataDir: opts.dataDir,
-          workspacePath: args.workspacePath ?? opts.defaultWorkspace,
-          initiativeSlug: args.initiative ?? null,
-          mcpRoots: roots,
-          includePortfolio: args.includePortfolio !== false
-        });
-        return {
-          content: [{ type: "text", text: "ok" }],
-          structuredContent: snapshot
-        };
+        try {
+          const roots = await refreshMcpRoots();
+          const snapshot = await loadBoardSnapshot({
+            dataDir: opts.dataDir,
+            workspacePath: args.workspacePath ?? opts.defaultWorkspace,
+            initiativeSlug: args.initiative ?? null,
+            mcpRoots: roots,
+            includePortfolio: args.includePortfolio !== false,
+            geminiDir: opts.geminiDir
+          });
+          return uiOk(snapshot);
+        } catch (err) {
+          return uiFail(err instanceof Error ? err.message : String(err));
+        }
+      }
+    )
+  );
+  appOnlyTools.push(
+    j(
+      server,
+      "bmad_ui_discover_projects",
+      {
+        title: "Discover Antigravity BMAD Projects",
+        description: "Force-scan Antigravity project configs and conversation metadata for BMAD v7+ workspaces.",
+        inputSchema: {},
+        annotations: { readOnlyHint: true, openWorldHint: false },
+        _meta: { ui: { visibility: ["app"] } }
+      },
+      async () => {
+        try {
+          const roots = await refreshMcpRoots();
+          const discovery = await syncDiscoveredWorkspaces(opts.dataDir, {
+            force: true,
+            mcpRoots: roots,
+            geminiDir: opts.geminiDir
+          });
+          const snapshot = await loadBoardSnapshot({
+            dataDir: opts.dataDir,
+            mcpRoots: roots,
+            includePortfolio: true,
+            geminiDir: opts.geminiDir
+          });
+          return uiOk({ ...snapshot, discovery });
+        } catch (err) {
+          return uiFail(err instanceof Error ? err.message : String(err));
+        }
+      }
+    )
+  );
+  appOnlyTools.push(
+    j(
+      server,
+      "bmad_ui_scan_folder",
+      {
+        title: "Scan Parent Folder for BMAD Projects",
+        description: "Scan a local parent folder (up to 3 levels deep) for BMAD v7+ projects and add them to the portfolio.",
+        inputSchema: {
+          folderPath: external_exports.string()
+        },
+        annotations: { readOnlyHint: true, openWorldHint: false },
+        _meta: { ui: { visibility: ["app"] } }
+      },
+      async (args) => {
+        try {
+          const scanResult = scanAndRegisterFolder(opts.dataDir, args.folderPath);
+          const roots = await refreshMcpRoots();
+          const snapshot = await loadBoardSnapshot({
+            dataDir: opts.dataDir,
+            workspacePath: scanResult.selected ?? void 0,
+            mcpRoots: roots,
+            includePortfolio: true,
+            geminiDir: opts.geminiDir
+          });
+          return uiOk({ ...snapshot, folderScan: scanResult });
+        } catch (err) {
+          return uiFail(err instanceof Error ? err.message : String(err));
+        }
       }
     )
   );
@@ -39122,7 +39559,7 @@ Currently worked on by: ${activeOnNext.map((a) => a.name).join(", ")}` : "") : `
       "bmad_ui_select_workspace",
       {
         title: "Select BMAD Workspace",
-        description: "Switch or add/pin a BMAD project workspace in the UI.",
+        description: "Switch or add/pin a BMAD project workspace in the UI (expands ~ and strips quotes).",
         inputSchema: {
           workspacePath: external_exports.string(),
           pin: external_exports.boolean().optional()
@@ -39130,21 +39567,24 @@ Currently worked on by: ${activeOnNext.map((a) => a.name).join(", ")}` : "") : `
         _meta: { ui: { visibility: ["app"] } }
       },
       async (args) => {
-        const abs = path6.resolve(args.workspacePath.trim());
-        if (!fs4.existsSync(abs) || !fs4.statSync(abs).isDirectory()) {
-          throw new Error(`Directory not found: ${abs}`);
+        try {
+          const abs = expandUserPath(args.workspacePath);
+          if (!abs) return uiFail("Please enter a workspace folder path.");
+          if (!fs5.existsSync(abs) || !fs5.statSync(abs).isDirectory()) {
+            return uiFail(`Directory not found: ${abs}`);
+          }
+          recordWorkspace(opts.dataDir, abs, { pin: Boolean(args.pin) });
+          updateSettings(opts.dataDir, { workspaces: { selectedWorkspace: abs } });
+          const snapshot = await loadBoardSnapshot({
+            dataDir: opts.dataDir,
+            workspacePath: abs,
+            includePortfolio: true,
+            geminiDir: opts.geminiDir
+          });
+          return uiOk(snapshot);
+        } catch (err) {
+          return uiFail(err instanceof Error ? err.message : String(err));
         }
-        recordWorkspace(opts.dataDir, abs, { pin: Boolean(args.pin) });
-        updateSettings(opts.dataDir, { workspaces: { selectedWorkspace: abs } });
-        const snapshot = await loadBoardSnapshot({
-          dataDir: opts.dataDir,
-          workspacePath: abs,
-          includePortfolio: true
-        });
-        return {
-          content: [{ type: "text", text: `Switched workspace to ${abs}` }],
-          structuredContent: snapshot
-        };
       }
     )
   );
@@ -39161,16 +39601,18 @@ Currently worked on by: ${activeOnNext.map((a) => a.name).join(", ")}` : "") : `
         _meta: { ui: { visibility: ["app"] } }
       },
       async (args) => {
-        const nextSettings = removeWorkspace(opts.dataDir, args.workspacePath);
-        const snapshot = await loadBoardSnapshot({
-          dataDir: opts.dataDir,
-          workspacePath: nextSettings.workspaces.selectedWorkspace,
-          includePortfolio: true
-        });
-        return {
-          content: [{ type: "text", text: "Removed workspace from saved list." }],
-          structuredContent: snapshot
-        };
+        try {
+          const nextSettings = removeWorkspace(opts.dataDir, expandUserPath(args.workspacePath));
+          const snapshot = await loadBoardSnapshot({
+            dataDir: opts.dataDir,
+            workspacePath: nextSettings.workspaces.selectedWorkspace,
+            includePortfolio: true,
+            geminiDir: opts.geminiDir
+          });
+          return uiOk(snapshot);
+        } catch (err) {
+          return uiFail(err instanceof Error ? err.message : String(err));
+        }
       }
     )
   );
@@ -39188,18 +39630,20 @@ Currently worked on by: ${activeOnNext.map((a) => a.name).join(", ")}` : "") : `
         _meta: { ui: { visibility: ["app"] } }
       },
       async (args) => {
-        const roots = await refreshMcpRoots();
-        const snapshot = await loadBoardSnapshot({
-          dataDir: opts.dataDir,
-          workspacePath: args.workspacePath ?? opts.defaultWorkspace,
-          initiativeSlug: args.initiative,
-          mcpRoots: roots,
-          includePortfolio: true
-        });
-        return {
-          content: [{ type: "text", text: `Selected initiative ${args.initiative}` }],
-          structuredContent: snapshot
-        };
+        try {
+          const roots = await refreshMcpRoots();
+          const snapshot = await loadBoardSnapshot({
+            dataDir: opts.dataDir,
+            workspacePath: args.workspacePath ?? opts.defaultWorkspace,
+            initiativeSlug: args.initiative,
+            mcpRoots: roots,
+            includePortfolio: true,
+            geminiDir: opts.geminiDir
+          });
+          return uiOk(snapshot);
+        } catch (err) {
+          return uiFail(err instanceof Error ? err.message : String(err));
+        }
       }
     )
   );
@@ -39232,11 +39676,12 @@ Currently worked on by: ${activeOnNext.map((a) => a.name).join(", ")}` : "") : `
         _meta: { ui: { visibility: ["app"] } }
       },
       async (args) => {
-        const updated = updateSettings(opts.dataDir, args);
-        return {
-          content: [{ type: "text", text: "Settings saved." }],
-          structuredContent: { settings: updated }
-        };
+        try {
+          const updated = updateSettings(opts.dataDir, args);
+          return uiOk({ settings: updated });
+        } catch (err) {
+          return uiFail(err instanceof Error ? err.message : String(err));
+        }
       }
     )
   );
@@ -39255,20 +39700,25 @@ Currently worked on by: ${activeOnNext.map((a) => a.name).join(", ")}` : "") : `
         _meta: { ui: { visibility: ["app"] } }
       },
       async (args) => {
-        const settings = loadSettings(opts.dataDir);
-        const ws = args.workspacePath ?? settings.workspaces.selectedWorkspace ?? opts.defaultWorkspace;
-        const preview = await readSafeFilePreview(ws, args.filePath);
-        return {
-          content: [{ type: "text", text: preview.content }],
-          structuredContent: preview
-        };
+        try {
+          const settings = loadSettings(opts.dataDir);
+          const ws = args.workspacePath ?? settings.workspaces.selectedWorkspace ?? opts.defaultWorkspace;
+          const preview = await readSafeFilePreview(ws, args.filePath);
+          return uiOk(preview);
+        } catch (err) {
+          return uiFail(err instanceof Error ? err.message : String(err));
+        }
       }
     )
   );
   server.server.oninitialized = () => {
     const caps = server.server.getClientCapabilities?.();
-    const hasUi = Boolean(H(caps));
-    if (!hasUi) {
+    const clientInfo = server.server.getClientVersion?.();
+    const hasUi = Boolean(
+      H(caps) || caps?.extensions?.["com.google.antigravity/ui"] || caps?.experimental?.["io.modelcontextprotocol/ui"]
+    );
+    const isExplicitCli = typeof clientInfo?.name === "string" && /\b(cli|agy)\b|antigravity-cli/i.test(clientInfo.name);
+    if (!hasUi && isExplicitCli) {
       for (const tool of appOnlyTools) {
         tool?.disable?.();
       }
@@ -39282,7 +39732,7 @@ async function main() {
   const transport = new StdioServerTransport();
   await server.connect(transport);
 }
-var isMain = process.argv[1] && path6.resolve(process.argv[1]) === path6.resolve(fileURLToPath(import.meta.url));
+var isMain = process.argv[1] && path7.resolve(process.argv[1]) === path7.resolve(fileURLToPath3(import.meta.url));
 if (isMain) {
   main().catch((err) => {
     process.stderr.write(`bmad-sprint-board MCP server error: ${err?.stack ?? err}

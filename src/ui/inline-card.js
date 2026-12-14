@@ -167,6 +167,21 @@ async function boot() {
     if (result?.structuredContent) {
       data = result.structuredContent
       render()
+      return
+    }
+    const textItem = Array.isArray(result?.content)
+      ? result.content.find((c) => c?.type === 'text' && typeof c.text === 'string')
+      : null
+    if (textItem?.text) {
+      try {
+        const parsed = JSON.parse(textItem.text)
+        if (parsed && typeof parsed === 'object') {
+          data = parsed
+          render()
+        }
+      } catch {
+        // Plain text fallback — ignore
+      }
     }
   }
   app.onhostcontextchanged = applyHostTheme

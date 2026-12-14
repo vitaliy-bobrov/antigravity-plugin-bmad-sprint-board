@@ -162,14 +162,18 @@ export function applyHookEvent(state, payload, now = Date.now()) {
 
   const eventName = String(payload?.hookEventName ?? '')
   const conversationId = String(payload?.conversationId ?? 'unknown')
+  const rootConvId = typeof payload?.rootConversationId === 'string' && payload.rootConversationId.trim()
+    ? payload.rootConversationId.trim()
+    : null
+  const isChildConv = Boolean(rootConvId && rootConvId !== conversationId)
   const modelName = typeof payload?.modelName === 'string' ? payload.modelName : null
   const hints = extractHintsFromHook(payload ?? {})
 
   const prev = next.agents[conversationId] ?? {
     id: conversationId,
     conversationId,
-    parentId: null,
-    kind: 'primary',
+    parentId: isChildConv ? rootConvId : null,
+    kind: isChildConv ? 'subagent' : 'primary',
     name: summarizeLabel(conversationId, modelName, payload?.lastUserInput),
     modelName,
     workspacePath: hints.workspacePath,
