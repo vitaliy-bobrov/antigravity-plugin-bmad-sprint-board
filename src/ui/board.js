@@ -113,6 +113,7 @@ const state = {
   toast: null,
   toastTimer: null,
   pollTimer: null,
+  remoteFollowUpTimer: null,
   pollInFlight: false,
   hostSupportsMessage: true,
   hostSupportsContext: true,
@@ -124,11 +125,13 @@ const state = {
   hostContext: null,
   interactingControl: false,
   pendingRender: false,
+  switchingWorkspace: false,
+  lastLoadingAnnouncement: '',
   loading: true,
   error: null,
 }
 
-const app = new App({ name: 'BMAD Sprint Board', version: '1.0.0' })
+const app = new App({ name: 'BMAD Sprint Board', version: '1.1.3' })
 let connectPromise = null
 
 function extractPayload(raw) {
@@ -164,6 +167,17 @@ function extractErrorText(res, fallback) {
     if (joined) return joined
   }
   return fallback
+}
+
+function isSelectOpenOrFocused(selectEl) {
+  if (!selectEl) return false
+  if (document.activeElement === selectEl || selectEl.contains(document.activeElement)) return true
+  try {
+    if (selectEl.matches(':open')) return true
+  } catch {
+    // Older engine without :open
+  }
+  return false
 }
 
 function isEditingFormControl() {
@@ -209,7 +223,9 @@ function computeSnapshotSignature(snap) {
       (live.warnings ?? []).map((w) => w.message),
       (live.events ?? []).slice(0, 12).map((e) => e.ts),
     ],
-    portfolio: (snap.portfolio ?? []).map((x) => [x.path, x.version, x.activeAgents, x.selected, x.unfinished, x.contradictions]),
+    portfolio: (snap.portfolio ?? []).map((x) => [x.path, x.version, x.activeAgents, x.selected, x.unfinished, x.contradictions, Boolean(x.remoteStatsDeferred)]),
+    remoteDiscovery: [Boolean(snap.remoteDiscovery?.running), snap.remoteDiscovery?.foundCount ?? 0],
+    remoteStatus: snap.remoteStatus?.mode ?? null,
     settings: snap.settings ?? null,
   })
 }
@@ -242,11 +258,23 @@ function showToast(msg) {
   }, 3000)
 }
 
+function scheduleRemoteFollowUp(snap) {
+  clearTimeout(state.remoteFollowUpTimer)
+  if (window.__BMAD_DEMO_DATA__) return
+  const remoteBusy = Boolean(snap?.remoteDiscovery?.running || snap?.remoteStatus?.pending)
+  if (!remoteBusy) return
+  state.remoteFollowUpTimer = setTimeout(() => {
+    if (document.visibilityState === 'hidden') return
+    void pollNow({ quiet: true, includePortfolio: true })
+  }, 1200)
+}
+
 function applySnapshot(snap) {
   if (!snap || typeof snap !== 'object') return
   const firstLoad = !state.snapshot
   state.snapshot = snap
   state.loading = false
+  state.switchingWorkspace = false
   state.error = null
   state.lastRenderSig = computeSnapshotSignature(snap)
   if (snap.view && TABS.some((t) => t.id === snap.view)) {
@@ -256,6 +284,7 @@ function applySnapshot(snap) {
     state.graphFilter = snap.settings.ui.defaultGraphFilter
   }
   schedulePoll()
+  scheduleRemoteFollowUp(snap)
   render()
 }
 
@@ -301,16 +330,19 @@ async function callAppTool(name, args = {}) {
   return payload
 }
 
-async function pollNow({ quiet = false, forceRefresh = false } = {}) {
+async function pollNow({ quiet = false, forceRefresh = false, includePortfolio = undefined } = {}) {
   if (state.pollInFlight) return
   state.pollInFlight = true
   try {
     const ws = state.snapshot?.project?.workspacePath ?? undefined
     const init = state.snapshot?.project?.selectedInitiative ?? undefined
+    const wantPortfolio = typeof includePortfolio === 'boolean'
+      ? includePortfolio
+      : (state.tab === 'initiatives' || state.tab === 'settings' || Boolean(state.snapshot?.remoteDiscovery?.running))
     const payload = await callAppTool('bmad_ui_poll', {
       workspacePath: ws,
       initiative: init,
-      includePortfolio: state.tab === 'initiatives' || state.tab === 'settings',
+      includePortfolio: wantPortfolio,
       forceRefresh,
     })
     const merged = {
@@ -324,9 +356,11 @@ async function pollNow({ quiet = false, forceRefresh = false } = {}) {
     const changed = nextSig !== state.lastRenderSig
     state.snapshot = merged
     state.loading = false
+    state.switchingWorkspace = false
     state.error = null
     state.lastRenderSig = nextSig
     schedulePoll()
+    scheduleRemoteFollowUp(merged)
     if (changed) {
       if (isEditingFormControl()) {
         state.pendingRender = true
@@ -336,6 +370,8 @@ async function pollNow({ quiet = false, forceRefresh = false } = {}) {
     }
   } catch (err) {
     if (!quiet) {
+      state.loading = false
+      state.switchingWorkspace = false
       state.error = err instanceof Error ? err.message : String(err)
       render()
     }
@@ -820,20 +856,22 @@ function renderInitiativesView(project, portfolio) {
     <div class="section-head" style="margin-top:6px"><span>Workspaces portfolio (${portfolio.length})</span></div>
     ${portfolio.map((p) => `<div class="card" style="${p.selected ? 'border-color:var(--ag-info-border)' : ''}">
       <div class="topbar-row">
-        <div class="ticket-top">
-          <strong>${esc(p.name)}</strong>
+        <div class="ticket-top" style="min-width:0;flex:1 1 auto">
+          <strong class="portfolio-name" title="${esc(p.name)}">${esc(p.name)}</strong>
           ${p.kind === 'github' ? `<span class="tag" data-tone="info">${icon('cloud', 'icon-sm')} GitHub</span>` : ''}
           <span class="tag" data-tone="${p.version === 'v7' ? 'success' : 'warn'}">${esc(p.version)}</span>
           ${p.activeAgents > 0 ? `<span class="tag" data-tone="success">● ${p.activeAgents} active</span>` : ''}
           ${p.selected ? '<span class="tag" data-tone="info">Selected</span>' : ''}
         </div>
-        <div class="split-actions">
+        <div class="split-actions" style="flex-shrink:0">
           ${p.selected ? '' : `<button type="button" class="btn btn-sm btn-primary" data-select-workspace="${esc(p.path)}">Open</button>`}
           <button type="button" class="btn btn-icon btn-ghost" data-remove-workspace="${esc(p.path)}" title="Remove from saved list" aria-label="Remove workspace">${icon('x', 'icon-sm')}</button>
         </div>
       </div>
-      <div class="field-desc"><code>${esc(p.path)}</code></div>
-      ${p.version === 'v7' ? `<div class="ticket-meta">
+      <div class="field-desc portfolio-path" title="${esc(p.path)}"><code>${esc(p.path)}</code></div>
+      ${p.remoteStatsDeferred
+        ? '<div class="ticket-meta"><span>Remote GitHub repo · open to load sprint details</span></div>'
+        : p.version === 'v7' ? `<div class="ticket-meta">
         <span>${p.initiativesCount} initiative(s)</span>
         <span>${p.settled}/${p.tickets} settled</span>
         <span>${p.unfinished} unfinished</span>
@@ -886,7 +924,9 @@ function renderSettingsView(settings, remoteStatus) {
     ? '<span class="tag" data-tone="success">gh CLI signed in (private + public)</span>'
     : remoteStatus?.mode === 'env-token'
       ? '<span class="tag" data-tone="success">GITHUB_TOKEN set (private + public)</span>'
-      : '<span class="tag" data-tone="warn">Public REST API only (gh not signed in)</span>'
+      : remoteStatus?.mode === 'checking'
+        ? '<span class="tag">Checking GitHub CLI…</span>'
+        : '<span class="tag" data-tone="warn">Public REST API only (gh not signed in)</span>'
 
   return `<div class="settings-grid">
     <div class="card">
@@ -1119,14 +1159,163 @@ function renderDrawer() {
   </div>`
 }
 
+let shellRefs = null
+
+function formatWorkspaceOptionLabel(p) {
+  if (p.kind !== 'github') return p.name
+  const raw = String(p.name ?? '')
+  const slash = raw.indexOf('/')
+  if (slash > 0) {
+    const owner = raw.slice(0, slash)
+    const repo = raw.slice(slash + 1)
+    return `☁ ${repo} · ${owner}`
+  }
+  return `☁ ${raw}`
+}
+
+function renderBoardSkeleton() {
+  return `<section class="skeleton" aria-busy="true" inert aria-hidden="true">
+    <div class="health-grid">
+      <div class="stat-card"><span class="sk-val">0</span><span class="sk-bar" style="--sk-w:64%">Unfinished</span></div>
+      <div class="stat-card"><span class="sk-val">0</span><span class="sk-bar" style="--sk-w:78%">Does not add up</span></div>
+      <div class="stat-card"><span class="sk-val">0/0</span><span class="sk-bar" style="--sk-w:70%">Tickets settled</span></div>
+      <div class="stat-card"><span class="sk-val">0</span><span class="sk-bar" style="--sk-w:62%">Active agents</span></div>
+    </div>
+    <div class="next-banner">
+      <div style="flex:1;display:flex;flex-direction:column;gap:7px">
+        <span class="sk-bar" style="--sk-w:34%">Next step</span>
+        <span class="sk-bar sk-bar-lg" style="--sk-w:74%">Recommended ticket</span>
+      </div>
+      <span class="sk-chip" style="--sk-w:92px">Ask agent</span>
+    </div>
+    <div class="card">
+      <div class="section-head">
+        <span class="sk-bar" style="--sk-w:28%">Status lanes</span>
+        <span class="sk-bar" style="--sk-w:16%">Epics</span>
+      </div>
+      <div class="lane-body" style="border-top:0;gap:10px;padding-top:4px">
+        <div style="display:flex;flex-direction:column;gap:6px;padding:4px 0">
+          <div style="display:flex;gap:6px"><span class="sk-chip" style="--sk-w:44px">1.1</span><span class="sk-chip" style="--sk-w:72px">in-progress</span></div>
+          <span class="sk-bar sk-bar-lg" style="--sk-w:84%">Ticket title</span>
+          <span class="sk-bar" style="--sk-w:46%">Metadata</span>
+        </div>
+        <div style="display:flex;flex-direction:column;gap:6px;padding:4px 0">
+          <div style="display:flex;gap:6px"><span class="sk-chip" style="--sk-w:44px">1.2</span><span class="sk-chip" style="--sk-w:64px">backlog</span></div>
+          <span class="sk-bar sk-bar-lg" style="--sk-w:68%">Ticket title</span>
+          <span class="sk-bar" style="--sk-w:38%">Metadata</span>
+        </div>
+      </div>
+    </div>
+  </section>`
+}
+
+function setLoadingAnnouncement(message) {
+  const statusEl = shellRefs?.loadingStatus
+  if (!statusEl) return
+  if (!message) {
+    statusEl.textContent = ''
+    return
+  }
+  let next = message
+  if (next === state.lastLoadingAnnouncement) next += '\u00A0'
+  state.lastLoadingAnnouncement = next
+  statusEl.textContent = next
+}
+
+function ensureShellMounted(root) {
+  if (shellRefs && root.contains(shellRefs.shell)) return shellRefs
+
+  root.innerHTML = `<p id="bmad-loading-status" class="sr-only" role="status"></p>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="topbar-row">
+        <div class="brand-group">
+          <span class="brand-mark">${icon('layers', 'icon-sm')}</span>
+          <span class="brand-title">BMAD Board</span>
+          <div class="topbar-controls">
+            <select class="ws-select ws-select-project" data-quick-ws aria-label="Switch workspace" hidden></select>
+            <select class="ws-select ws-select-init" data-quick-init aria-label="Select initiative" hidden></select>
+            <span class="tag remote-ref-tag" data-ws-tag hidden></span>
+          </div>
+        </div>
+        <div class="topbar-actions">
+          <span class="remote-sync-pill" data-remote-sync hidden title="Discovering remote GitHub BMAD projects in background">
+            <span class="pulse-dot"></span>
+            <span>Syncing</span>
+          </span>
+          <button type="button" class="live-pill" data-active="false" data-jump-tab="live" title="Open real-time Antigravity agent graph">
+            <span class="pulse-dot"></span>
+            <span data-live-label>Idle</span>
+          </button>
+          <button type="button" class="btn btn-icon btn-ghost" data-refresh="1" title="Refresh BMAD files and live activity" aria-label="Refresh">${icon('refresh')}</button>
+        </div>
+      </div>
+      <div class="tablist" role="tablist" aria-label="BMAD Sprint Board views">
+        ${TABS.map((t) => `<button type="button" role="tab" class="tab-btn" id="tab-${t.id}" aria-selected="${state.tab === t.id}" tabindex="${state.tab === t.id ? 0 : -1}" data-tab="${t.id}"><span>${esc(t.label)}</span><span class="tab-badge" data-tab-badge="${t.id}" hidden></span></button>`).join('')}
+      </div>
+    </header>
+    <main class="main-content" role="tabpanel" aria-labelledby="tab-${state.tab}"></main>
+    <div id="bmad-drawer-root"></div>
+  </div>`
+
+  const tabButtons = new Map()
+  const tabBadges = new Map()
+  for (const t of TABS) {
+    tabButtons.set(t.id, root.querySelector(`#tab-${t.id}`))
+    tabBadges.set(t.id, root.querySelector(`[data-tab-badge="${t.id}"]`))
+  }
+
+  shellRefs = {
+    loadingStatus: root.querySelector('#bmad-loading-status'),
+    shell: root.querySelector('.app-shell'),
+    wsSelect: root.querySelector('[data-quick-ws]'),
+    initSelect: root.querySelector('[data-quick-init]'),
+    wsTag: root.querySelector('[data-ws-tag]'),
+    remoteSyncPill: root.querySelector('[data-remote-sync]'),
+    livePill: root.querySelector('.live-pill'),
+    liveLabel: root.querySelector('[data-live-label]'),
+    refreshBtn: root.querySelector('[data-refresh]'),
+    tabButtons,
+    tabBadges,
+    main: root.querySelector('main.main-content'),
+    drawerRoot: root.querySelector('#bmad-drawer-root'),
+    wsSelectSig: null,
+    initSelectSig: null,
+    lastBodyHtml: null,
+    lastDrawerHtml: null,
+  }
+  return shellRefs
+}
+
+function syncSelectControl(selectEl, options, selectedValue, sigKey, tooltipText) {
+  if (!selectEl) return
+  if (options.length === 0) {
+    selectEl.hidden = true
+    return
+  }
+  selectEl.hidden = false
+  if (tooltipText) selectEl.title = tooltipText
+  else selectEl.removeAttribute('title')
+
+  // Never rebuild options while the user has the select focused/open
+  if (isSelectOpenOrFocused(selectEl)) return
+
+  const sig = JSON.stringify(options)
+  if (shellRefs[sigKey] !== sig) {
+    shellRefs[sigKey] = sig
+    selectEl.innerHTML = `<button type="button"><selectedcontent></selectedcontent></button>${options.map((o) =>
+      `<option value="${esc(o.value)}" title="${esc(o.title ?? o.label)}"${o.value === selectedValue ? ' selected' : ''}>${esc(o.label)}</option>`,
+    ).join('')}`
+  }
+  if (selectedValue != null && selectEl.value !== selectedValue) {
+    selectEl.value = selectedValue
+  }
+}
+
 function render() {
   const root = document.getElementById('app')
   if (!root) return
-
-  if (state.loading && !state.snapshot) {
-    root.innerHTML = `<div class="app-shell"><div class="main-content"><div class="card">Loading BMAD v7 Sprint Board…</div></div></div>`
-    return
-  }
+  const refs = ensureShellMounted(root)
 
   const snap = state.snapshot
   const project = snap?.project ?? { version: 'none', summaries: [], initiatives: [] }
@@ -1135,10 +1324,108 @@ function render() {
   const portfolio = snap?.portfolio ?? []
   const settings = snap?.settings ?? { hooks: {}, live: {}, remote: {}, ui: {} }
   const remoteStatus = snap?.remoteStatus ?? null
+  const remoteDiscovery = snap?.remoteDiscovery ?? null
   const remoteError = snap?.remoteError ?? null
 
+  const showSkeleton = (state.loading && !snap) || state.switchingWorkspace
+  if (showSkeleton) {
+    setLoadingAnnouncement(state.switchingWorkspace ? 'Switching workspace…' : 'Loading BMAD Sprint Board…')
+  } else {
+    setLoadingAnnouncement('')
+  }
+
+  // 1. Patch persistent header controls in place (zero DOM teardown -> zero tab blink or swallowed clicks)
+  const v7Portfolio = portfolio.filter((p) => p.version === 'v7' || p.selected)
+  const wsOptions = v7Portfolio.length > 1
+    ? v7Portfolio.map((p) => ({
+        value: p.path,
+        label: formatWorkspaceOptionLabel(p),
+        title: p.name,
+      }))
+    : []
+  const selectedWsObj = v7Portfolio.find((p) => p.selected) ?? null
+  syncSelectControl(
+    refs.wsSelect,
+    wsOptions,
+    selectedWsObj?.path ?? project.workspacePath ?? null,
+    'wsSelectSig',
+    selectedWsObj?.name ?? project.workspaceName ?? '',
+  )
+
+  const initOptions = (project.summaries ?? []).map((s) => ({
+    value: s.slug,
+    label: `${s.slug}${s.active ? ' ★' : ''}`,
+    title: `${s.title ?? s.slug} (${s.slug})`,
+  }))
+  const selectedInitObj = (project.summaries ?? []).find((s) => s.selected) ?? null
+  syncSelectControl(
+    refs.initSelect,
+    initOptions,
+    selectedInitObj?.slug ?? project.selectedInitiative ?? null,
+    'initSelectSig',
+    selectedInitObj ? `${selectedInitObj.title ?? selectedInitObj.slug}` : '',
+  )
+
+  // Compact workspace/remote tag (when single workspace or remote branch ref)
+  if (project.workspaceKind === 'github') {
+    const tagLabel = v7Portfolio.length > 1
+      ? (project.remoteRef || 'GitHub')
+      : `${project.workspaceName ?? 'GitHub'}${project.remoteRef ? ` · ${project.remoteRef}` : ''}`
+    const tagHtml = `${icon('cloud', 'icon-sm')} <span>${esc(tagLabel)}</span>`
+    refs.wsTag.hidden = false
+    refs.wsTag.dataset.tone = 'info'
+    refs.wsTag.title = project.workspacePath ?? ''
+    if (refs.wsTag.innerHTML !== tagHtml) refs.wsTag.innerHTML = tagHtml
+  } else if (project.summaries.length === 0 && project.workspaceName && v7Portfolio.length <= 1) {
+    refs.wsTag.hidden = false
+    delete refs.wsTag.dataset.tone
+    refs.wsTag.title = project.workspacePath ?? ''
+    if (refs.wsTag.textContent !== project.workspaceName) refs.wsTag.textContent = project.workspaceName
+  } else {
+    refs.wsTag.hidden = true
+  }
+
+  // Non-intrusive background remote discovery pill
+  const remoteSyncing = Boolean(remoteDiscovery?.running)
+  refs.remoteSyncPill.hidden = !remoteSyncing
+  refs.refreshBtn.classList.toggle('is-spinning', Boolean(state.switchingWorkspace))
+
+  // Live status pill (updated in place)
+  refs.livePill.dataset.active = String(live.activeCount > 0)
+  const liveText = live.activeCount > 0 ? `${live.activeCount} live` : 'Idle'
+  if (refs.liveLabel.textContent !== liveText) refs.liveLabel.textContent = liveText
+
+  // Persistent tabs (NEVER destroyed -> hover never blinks, clicks always register on 1st click)
+  const gapCount = (init?.health?.unfinished ?? 0) + (init?.health?.contradictions ?? 0)
+  for (const t of TABS) {
+    const btn = refs.tabButtons.get(t.id)
+    const badge = refs.tabBadges.get(t.id)
+    if (btn) {
+      const selected = state.tab === t.id
+      btn.setAttribute('aria-selected', String(selected))
+      btn.tabIndex = selected ? 0 : -1
+    }
+    if (badge) {
+      if (t.id === 'live' && live.activeCount > 0) {
+        badge.hidden = false
+        badge.dataset.tone = 'live'
+        badge.textContent = String(live.activeCount)
+      } else if (t.id === 'status' && gapCount > 0) {
+        badge.hidden = false
+        badge.dataset.tone = (init?.health?.contradictions ?? 0) > 0 ? 'warn' : ''
+        badge.textContent = String(gapCount)
+      } else {
+        badge.hidden = true
+      }
+    }
+  }
+  refs.main.setAttribute('aria-labelledby', `tab-${state.tab}`)
+
+  // 2. Render main content body (only touch DOM when markup actually changed)
   let bodyHtml = ''
-  if (state.error) {
+  if (showSkeleton) {
+    bodyHtml = renderBoardSkeleton()
+  } else if (state.error) {
     bodyHtml = `<div class="warning-banner"><strong>Error</strong><div>${esc(state.error)}</div></div>`
   } else if (project.version === 'v6' && state.tab !== 'settings' && state.tab !== 'initiatives') {
     bodyHtml = `<div class="empty-box">
@@ -1171,67 +1458,36 @@ function render() {
     bodyHtml = renderSettingsView(settings, remoteStatus)
   }
 
-  const gapCount = (init?.health?.unfinished ?? 0) + (init?.health?.contradictions ?? 0)
-  const prevGraph = root.querySelector('.graph-stage')
-  const prevGraphScroll = prevGraph ? { left: prevGraph.scrollLeft, top: prevGraph.scrollTop } : null
-  const prevTable = root.querySelector('.table-wrapper')
-  const prevTableScroll = prevTable ? { left: prevTable.scrollLeft, top: prevTable.scrollTop } : null
+  if (bodyHtml !== refs.lastBodyHtml) {
+    const prevGraph = refs.main.querySelector('.graph-stage')
+    const prevGraphScroll = prevGraph ? { left: prevGraph.scrollLeft, top: prevGraph.scrollTop } : null
+    const prevTable = refs.main.querySelector('.table-wrapper')
+    const prevTableScroll = prevTable ? { left: prevTable.scrollLeft, top: prevTable.scrollTop } : null
 
-  const v7Portfolio = portfolio.filter((p) => p.version === 'v7' || p.selected)
+    refs.main.innerHTML = bodyHtml
+    refs.lastBodyHtml = bodyHtml
 
-  root.innerHTML = `<div class="app-shell">
-    <header class="topbar">
-      <div class="topbar-row">
-        <div class="brand-group">
-          <span class="brand-mark">${icon('layers', 'icon-sm')}</span>
-          <span class="brand-title">BMAD Board</span>
-          ${v7Portfolio.length > 1 ? `<select class="ws-select" data-quick-ws aria-label="Switch workspace">
-            ${v7Portfolio.map((p) => `<option value="${esc(p.path)}" ${p.selected ? 'selected' : ''}>${p.kind === 'github' ? '☁ ' : ''}${esc(p.name)}</option>`).join('')}
-          </select>` : ''}
-          ${project.summaries.length > 0 ? `<select class="ws-select" data-quick-init aria-label="Select initiative">
-            ${project.summaries.map((s) => `<option value="${esc(s.slug)}" ${s.selected ? 'selected' : ''}>${esc(s.slug)}${s.active ? ' ★' : ''}</option>`).join('')}
-          </select>` : (project.workspaceName && v7Portfolio.length <= 1 ? `<span class="tag">${esc(project.workspaceName)}</span>` : '')}
-          ${project.workspaceKind === 'github' ? `<span class="tag" data-tone="info" title="${esc(project.workspacePath ?? '')}">${icon('cloud', 'icon-sm')} ${v7Portfolio.length > 1 ? (project.remoteRef ? esc(project.remoteRef) : 'GitHub') : `${esc(project.workspaceName ?? 'GitHub')}${project.remoteRef ? ` · ${esc(project.remoteRef)}` : ''}`}</span>` : ''}
-        </div>
-        <div class="topbar-actions">
-          <button type="button" class="live-pill" data-active="${live.activeCount > 0}" data-jump-tab="live" title="Open real-time Antigravity agent graph">
-            <span class="pulse-dot"></span>
-            <span>${live.activeCount > 0 ? `${live.activeCount} live` : 'Idle'}</span>
-          </button>
-          <button type="button" class="btn btn-icon btn-ghost" data-refresh="1" title="Refresh BMAD files and live activity" aria-label="Refresh">${icon('refresh')}</button>
-        </div>
-      </div>
-      <div class="tablist" role="tablist" aria-label="BMAD Sprint Board views">
-        ${TABS.map((t) => {
-          let badge = ''
-          if (t.id === 'live' && live.activeCount > 0) {
-            badge = `<span class="tab-badge" data-tone="live">${live.activeCount}</span>`
-          } else if (t.id === 'status' && gapCount > 0) {
-            badge = `<span class="tab-badge" data-tone="${(init?.health?.contradictions ?? 0) > 0 ? 'warn' : ''}">${gapCount}</span>`
-          }
-          return `<button type="button" role="tab" class="tab-btn" id="tab-${t.id}" aria-selected="${state.tab === t.id}" tabindex="${state.tab === t.id ? 0 : -1}" data-tab="${t.id}">${esc(t.label)}${badge}</button>`
-        }).join('')}
-      </div>
-    </header>
-    <main class="main-content" role="tabpanel" aria-labelledby="tab-${state.tab}">
-      ${bodyHtml}
-    </main>
-    ${renderDrawer()}
-  </div>`
-
-  if (prevGraphScroll) {
-    const nextGraph = root.querySelector('.graph-stage')
-    if (nextGraph) {
-      nextGraph.scrollLeft = prevGraphScroll.left
-      nextGraph.scrollTop = prevGraphScroll.top
+    if (prevGraphScroll) {
+      const nextGraph = refs.main.querySelector('.graph-stage')
+      if (nextGraph) {
+        nextGraph.scrollLeft = prevGraphScroll.left
+        nextGraph.scrollTop = prevGraphScroll.top
+      }
+    }
+    if (prevTableScroll) {
+      const nextTable = refs.main.querySelector('.table-wrapper')
+      if (nextTable) {
+        nextTable.scrollLeft = prevTableScroll.left
+        nextTable.scrollTop = prevTableScroll.top
+      }
     }
   }
-  if (prevTableScroll) {
-    const nextTable = root.querySelector('.table-wrapper')
-    if (nextTable) {
-      nextTable.scrollLeft = prevTableScroll.left
-      nextTable.scrollTop = prevTableScroll.top
-    }
+
+  // 3. Patch drawer independently
+  const drawerHtml = showSkeleton ? '' : renderDrawer()
+  if (drawerHtml !== refs.lastDrawerHtml) {
+    refs.drawerRoot.innerHTML = drawerHtml
+    refs.lastDrawerHtml = drawerHtml
   }
 }
 
@@ -1477,14 +1733,18 @@ document.addEventListener('click', (event) => {
 
   if (target.dataset.selectWorkspace) {
     const ws = target.dataset.selectWorkspace
+    state.switchingWorkspace = true
+    state.tab = 'status'
+    render()
     void (async () => {
       try {
         const payload = await callAppTool('bmad_ui_select_workspace', { workspacePath: ws })
         state.wsActionError = null
+        state.switchingWorkspace = false
         applySnapshot(payload)
-        state.tab = 'status'
-        render()
       } catch (err) {
+        state.switchingWorkspace = false
+        render()
         showToast(err instanceof Error ? err.message : String(err))
       }
     })()
@@ -1537,6 +1797,8 @@ document.addEventListener('click', (event) => {
 document.addEventListener('pointerdown', (event) => {
   if (event.target.closest?.('select, input, textarea')) {
     state.interactingControl = true
+  } else {
+    state.interactingControl = false
   }
 }, true)
 
@@ -1564,13 +1826,18 @@ document.addEventListener('change', (event) => {
 
   if (el.matches('[data-quick-ws]')) {
     const ws = el.value
+    state.switchingWorkspace = true
+    render()
     void (async () => {
       try {
         const payload = await callAppTool('bmad_ui_select_workspace', { workspacePath: ws })
         state.wsActionError = null
+        state.switchingWorkspace = false
         applySnapshot(payload)
         showToast(`Switched to ${payload.project?.workspaceName ?? ws}`)
       } catch (err) {
+        state.switchingWorkspace = false
+        render()
         showToast(err instanceof Error ? err.message : String(err))
       }
     })()
@@ -1692,10 +1959,10 @@ async function boot() {
 
   try {
     await ensureConnected()
-    // If launched manually with `{}` and no ontoolresult yet, fetch snapshot directly
+    // If launched manually with `{}` and no ontoolresult yet, fetch snapshot promptly
     setTimeout(() => {
-      if (!state.snapshot) void pollNow({ quiet: false })
-    }, 150)
+      if (!state.snapshot) void pollNow({ quiet: false, includePortfolio: true })
+    }, 40)
   } catch (err) {
     state.loading = false
     state.error = `Could not connect to Antigravity MCP App host: ${err instanceof Error ? err.message : err}`

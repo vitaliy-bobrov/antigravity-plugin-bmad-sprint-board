@@ -244,20 +244,34 @@ code {
   gap: 8px;
 }
 
+.sr-only {
+  position: absolute;
+  inline-size: 1px;
+  block-size: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+
 .topbar-row {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
   gap: 8px;
   justify-content: space-between;
+  min-inline-size: 0;
 }
 
 .brand-group {
   display: flex;
   align-items: center;
-  gap: 7px;
-  min-width: 0;
+  gap: 6px;
+  min-inline-size: 0;
   flex: 1 1 auto;
+  overflow: hidden;
 }
 
 .brand-mark {
@@ -277,8 +291,38 @@ code {
   font-weight: var(--ag-weight-semibold);
   letter-spacing: -0.01em;
   white-space: nowrap;
+  flex-shrink: 0;
+}
+
+@container shell (max-width: 620px) {
+  .brand-title {
+    display: none;
+  }
+
+  .remote-ref-tag {
+    display: none;
+  }
+}
+
+@container shell (max-width: 400px) {
+  .topbar-row {
+    flex-wrap: wrap;
+    row-gap: 6px;
+  }
+
+  .topbar-controls {
+    order: 3;
+    flex-basis: 100%;
+  }
+}
+
+.topbar-controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-inline-size: 0;
+  flex: 1 1 auto;
   overflow: hidden;
-  text-overflow: ellipsis;
 }
 
 .topbar-actions {
@@ -286,6 +330,36 @@ code {
   align-items: center;
   gap: 5px;
   flex-shrink: 0;
+}
+
+.remote-sync-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: var(--ag-radius-full);
+  font-size: 10.5px;
+  font-weight: var(--ag-weight-medium);
+  background: var(--ag-info-bg);
+  color: var(--ag-info);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.remote-sync-pill[hidden] {
+  display: none;
+}
+
+.remote-ref-tag {
+  max-inline-size: 110px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  flex-shrink: 1;
+}
+
+.remote-ref-tag[hidden] {
+  display: none;
 }
 
 .live-pill {
@@ -323,7 +397,8 @@ code {
   flex-shrink: 0;
 }
 
-.live-pill[data-active="true"] .pulse-dot {
+.live-pill[data-active="true"] .pulse-dot,
+.remote-sync-pill .pulse-dot {
   animation: bmad-pulse 1.6s ease-in-out infinite;
 }
 
@@ -332,8 +407,18 @@ code {
   50% { opacity: 0.4; transform: scale(0.78); }
 }
 
+@keyframes bmad-spin {
+  to { transform: rotate(360deg); }
+}
+
+.is-spinning .icon {
+  animation: bmad-spin 900ms linear infinite;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .live-pill[data-active="true"] .pulse-dot,
+  .remote-sync-pill .pulse-dot,
+  .is-spinning .icon,
   .graph-edge-live {
     animation: none !important;
   }
@@ -369,10 +454,11 @@ code {
   align-items: center;
   gap: 6px;
   border-radius: var(--ag-radius-sm);
-  transition: color 120ms ease, background 120ms ease;
+  user-select: none;
+  transition: color 90ms ease, background-color 90ms ease;
 }
 
-.tab-btn:hover {
+.tab-btn:not([aria-selected="true"]):hover {
   color: var(--ag-text);
   background: var(--ag-ghost);
 }
@@ -398,6 +484,10 @@ code {
   background: var(--ag-surface);
   color: var(--ag-text-2);
   font-variant-numeric: tabular-nums;
+}
+
+.tab-badge[hidden] {
+  display: none;
 }
 
 .tab-badge[data-tone="live"] {
@@ -628,9 +718,27 @@ code {
 }
 
 .ws-select {
-  max-width: 240px;
-  min-width: 115px;
   height: 25px;
+  min-inline-size: 0;
+  max-inline-size: clamp(110px, 34cqi, 210px);
+  flex: 0 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ws-select[hidden] {
+  display: none;
+}
+
+.ws-select-project {
+  flex: 1.35 1 120px;
+  max-inline-size: 240px;
+}
+
+.ws-select-init {
+  flex: 1 1 90px;
+  max-inline-size: 185px;
 }
 
 .text-input::placeholder {
@@ -657,8 +765,27 @@ code {
   .ws-select {
     display: inline-flex;
     align-items: center;
-    gap: 6px;
+    gap: 5px;
     cursor: pointer;
+  }
+
+  .ws-select > button {
+    all: unset;
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    min-inline-size: 0;
+    flex: 1 1 auto;
+    overflow: hidden;
+  }
+
+  .ws-select selectedcontent {
+    display: block;
+    min-inline-size: 0;
+    flex: 1 1 auto;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .select-input::picker(select),
@@ -670,6 +797,8 @@ code {
     box-shadow: var(--ag-shadow-md);
     padding: 4px;
     margin-block-start: 4px;
+    max-inline-size: min(380px, 92vw);
+    min-inline-size: 180px;
   }
 
   .select-input option,
@@ -678,6 +807,10 @@ code {
     border-radius: var(--ag-radius-xs);
     font-size: var(--ag-text-sm);
     cursor: pointer;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    max-inline-size: 100%;
   }
 
   .select-input option:hover,
@@ -689,7 +822,96 @@ code {
   .ws-select::picker-icon {
     color: var(--ag-text-3);
     font-size: 10px;
+    flex-shrink: 0;
+    margin-inline-start: auto;
   }
+}
+
+/* ── Modern Web Guidance Skeleton Loading Pattern (oklab + synced shimmer) ── */
+.skeleton[aria-busy="true"] {
+  --skeleton-tone: color-mix(in oklab, var(--ag-surface) 84%, var(--ag-text));
+  --skeleton-highlight: color-mix(in oklab, var(--ag-surface) 70%, var(--ag-text));
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  pointer-events: none;
+  user-select: none;
+}
+
+.skeleton[aria-busy="true"] .sk-bar,
+.skeleton[aria-busy="true"] .sk-val,
+.skeleton[aria-busy="true"] .sk-chip {
+  display: block;
+  border-radius: var(--ag-radius-xs);
+  background-color: var(--skeleton-tone);
+  color: transparent;
+}
+
+.skeleton[aria-busy="true"] .sk-val {
+  block-size: 22px;
+  inline-size: 46%;
+  margin-block-end: 6px;
+}
+
+.skeleton[aria-busy="true"] .sk-bar {
+  block-size: 11px;
+  inline-size: var(--sk-w, 72%);
+}
+
+.skeleton[aria-busy="true"] .sk-bar-lg {
+  block-size: 14px;
+  inline-size: var(--sk-w, 60%);
+}
+
+.skeleton[aria-busy="true"] .sk-chip {
+  display: inline-block;
+  block-size: 20px;
+  inline-size: var(--sk-w, 76px);
+  border-radius: var(--ag-radius-full);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .skeleton[aria-busy="true"] :is(.sk-bar, .sk-val, .sk-chip) {
+    background-image: linear-gradient(
+      110deg,
+      transparent 30%,
+      var(--skeleton-highlight) 50%,
+      transparent 70%
+    );
+    background-size: 200vw 100%;
+    background-attachment: fixed;
+    animation: bmad-skeleton-shimmer 1.6s linear infinite;
+  }
+}
+
+@keyframes bmad-skeleton-shimmer {
+  from { background-position: 100vw 0; }
+  to { background-position: -100vw 0; }
+}
+
+@media (forced-colors: active) {
+  .skeleton[aria-busy="true"] {
+    --skeleton-tone: GrayText;
+    --skeleton-highlight: GrayText;
+  }
+
+  .skeleton[aria-busy="true"] :is(.sk-bar, .sk-val, .sk-chip) {
+    forced-color-adjust: none;
+  }
+}
+
+.portfolio-name {
+  min-inline-size: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.portfolio-path {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* ── Quiet Borderless Pills / Tags ── */

@@ -753,6 +753,80 @@ test('discoverAntigravityWorkspaces merges single-query GitHub GraphQL viewer BM
   }
 })
 
+test('loadBoardSnapshot loads local BMAD projects immediately while remote GitHub discovery runs in background', async () => {
+  const { loadBoardSnapshot } = await import('../src/server/workspace.js')
+  const localWs = createSampleBmadWorkspace()
+  const dataDir = createTempDir('bmad-fast-local-data-')
+  const fakeGemini = createTempDir('bmad-fast-local-gemini-')
+
+  writeFile(fakeGemini, 'config/projects/local.json', JSON.stringify({
+    name: 'Local App',
+    workspacePath: localWs,
+  }))
+  writeFile(fakeGemini, 'config/projects/remote.json', JSON.stringify({
+    name: 'Remote App',
+    resources: [{ type: 'github/repo', resource: 'acme/very-long-remote-bmad-repository-name' }],
+  }))
+
+  let releaseRemote
+  const remoteGate = new Promise((resolve) => { releaseRemote = resolve })
+
+  const slowRemoteFetch = async (url) => {
+    await remoteGate
+    const u = String(url)
+    if (u.endsWith('/repos/acme/very-long-remote-bmad-repository-name')) {
+      return { ok: true, status: 200, json: async () => ({ default_branch: 'main' }) }
+    }
+    if (u.includes('/git/trees/main?recursive=1')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          tree: [{ path: '_bmad/config.toml', type: 'blob', sha: 'sha-1', size: 50 }],
+        }),
+      }
+    }
+    if (u.includes('raw.githubusercontent.com/acme/very-long-remote-bmad-repository-name/main/_bmad/config.toml')) {
+      return { ok: true, status: 200, text: async () => '[core]\noutput_folder = "{project-root}/_bmad-output"\n' }
+    }
+    return { ok: false, status: 404, json: async () => ({}), text: async () => '' }
+  }
+
+  // 1. Initial load MUST return immediately with local project without waiting for slowRemoteFetch!
+  const t0 = Date.now()
+  const snap1 = await loadBoardSnapshot({
+    dataDir,
+    geminiDir: fakeGemini,
+    includePortfolio: true,
+    githubOptions: { transport: 'public-rest', fetchImpl: slowRemoteFetch },
+  })
+  const elapsedMs = Date.now() - t0
+  assert.equal(snap1.project.version, 'v7')
+  assert.equal(snap1.project.workspacePath, path.resolve(localWs))
+  assert.equal(snap1.remoteDiscovery.running, true, 'remote discovery should be running asynchronously in background')
+  assert.ok(elapsedMs < 2000, `local-first load should return immediately (took ${elapsedMs}ms)`)
+
+  // 2. Release background remote discovery and verify the remote repo is registered automatically
+  releaseRemote()
+  let snap2 = null
+  for (let i = 0; i < 20; i += 1) {
+    await new Promise((r) => setTimeout(r, 25))
+    snap2 = await loadBoardSnapshot({
+      dataDir,
+      geminiDir: fakeGemini,
+      includePortfolio: true,
+      githubOptions: { transport: 'public-rest', fetchImpl: slowRemoteFetch },
+    })
+    if (!snap2.remoteDiscovery.running) break
+  }
+  assert.equal(snap2.remoteDiscovery.running, false)
+  const remoteEntry = snap2.portfolio.find((p) => p.path === 'github:acme/very-long-remote-bmad-repository-name')
+  assert.ok(remoteEntry, 'background remote discovery should register GitHub BMAD repo in portfolio')
+  assert.equal(remoteEntry.kind, 'github')
+  assert.equal(remoteEntry.remoteStatsDeferred, true, 'non-selected remote repo should not block load with full tree scan')
+})
+
+
 
 
 

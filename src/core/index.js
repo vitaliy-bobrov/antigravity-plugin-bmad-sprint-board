@@ -24,6 +24,7 @@ export {
   createGitHubIo,
   detectGitHubAuthStatus,
   discoverViewerBmadRepos,
+  getCachedGitHubAuthStatus,
   isGitHubWorkspaceId,
   parseGitHubWorkspace,
   probeRemoteBmadQuick,

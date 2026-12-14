@@ -11,6 +11,7 @@ import {
   createGitHubIo,
   createNodeIo,
   detectGitHubAuthStatus,
+  getCachedGitHubAuthStatus,
   parseGitHubWorkspace,
   scanProject,
   serializeProject,
@@ -26,14 +27,19 @@ import {
 import { computeLiveOverlay, loadActivity } from '../state/activity.js'
 import {
   detectBmadQuick,
-  discoverAntigravityWorkspaces,
+  discoverLocalWorkspaces,
+  discoverRemoteWorkspaces,
   scanDirectoryForBmad,
 } from './discovery.js'
 
 const MAX_PREVIEW_BYTES = 64 * 1024
-const DISCOVERY_TTL_MS = 15_000
+const LOCAL_DISCOVERY_TTL_MS = 15_000
+const REMOTE_DISCOVERY_TTL_MS = 60_000
+const REMOTE_PORTFOLIO_CACHE_TTL_MS = 5 * 60_000
 
-const lastDiscoveryByDataDir = new Map()
+const lastLocalDiscoveryByKey = new Map()
+const remoteDiscoveryStateByKey = new Map()
+const remotePortfolioSummaryCache = new Map()
 
 function existsDirSync(p) {
   try {
@@ -51,30 +57,35 @@ function isWorkspaceReachableSync(wsId, settings) {
   return existsDirSync(wsId)
 }
 
+function registerDiscoveredItems(dataDir, items) {
+  for (const item of items) {
+    recordWorkspace(dataDir, item.path, {
+      bmadVersion: item.bmadVersion,
+      selectIfEmpty: item.bmadVersion === 'v7',
+    })
+  }
+}
+
 /**
- * Run Antigravity Desktop + CLI project discovery (local + remote GitHub when
- * enabled in Settings) and register any BMAD projects found into settings.json.
+ * Fast local-only workspace discovery (zero network / zero subprocesses).
  */
-export async function syncDiscoveredWorkspaces(dataDir, {
+export async function syncLocalWorkspaces(dataDir, {
   force = false,
   mcpRoots = [],
   geminiDir = undefined,
-  githubProbeOptions = undefined,
 } = {}) {
   const settings = loadSettings(dataDir)
   const includeGitHub = Boolean(settings.remote?.enableGitHubProjects && settings.remote?.autoDiscoverGitHub)
-  const cacheKey = `${dataDir}::${geminiDir ?? ''}::${includeGitHub ? 'gh' : 'local'}`
+  const cacheKey = `${dataDir}::${geminiDir ?? ''}`
   const now = Date.now()
-  if (!force && now - (lastDiscoveryByDataDir.get(cacheKey) ?? 0) < DISCOVERY_TTL_MS) {
-    return { discoveredCount: 0, found: [] }
+  if (!force && now - (lastLocalDiscoveryByKey.get(cacheKey) ?? 0) < LOCAL_DISCOVERY_TTL_MS) {
+    return { discoveredCount: 0, found: [], githubCandidates: null }
   }
-  lastDiscoveryByDataDir.set(cacheKey, now)
+  lastLocalDiscoveryByKey.set(cacheKey, now)
 
-  const found = await discoverAntigravityWorkspaces({
+  const { found, githubCandidates } = await discoverLocalWorkspaces({
     geminiDir,
     includeGitHub,
-    force,
-    githubProbeOptions,
   })
 
   // Also check MCP client roots and process.cwd()
@@ -92,14 +103,129 @@ export async function syncDiscoveredWorkspaces(dataDir, {
     }
   }
 
-  for (const item of found) {
-    recordWorkspace(dataDir, item.path, {
-      bmadVersion: item.bmadVersion,
-      selectIfEmpty: item.bmadVersion === 'v7',
-    })
+  registerDiscoveredItems(dataDir, found)
+  return { discoveredCount: found.length, found, githubCandidates }
+}
+
+/**
+ * Kick off remote GitHub BMAD project discovery in the background (non-blocking),
+ * deduplicated per dataDir with a 60s TTL.
+ */
+export function triggerBackgroundRemoteDiscovery(dataDir, {
+  force = false,
+  geminiDir = undefined,
+  githubCandidates = undefined,
+  githubProbeOptions = undefined,
+} = {}) {
+  const settings = loadSettings(dataDir)
+  if (!settings.remote?.enableGitHubProjects || !settings.remote?.autoDiscoverGitHub) {
+    return { running: false, lastCompletedAt: null, foundCount: 0 }
   }
 
-  return { discoveredCount: found.length, found }
+  const cacheKey = `${dataDir}::${geminiDir ?? ''}`
+  const existing = remoteDiscoveryStateByKey.get(cacheKey) ?? {
+    running: false,
+    promise: null,
+    lastCompletedAt: null,
+    foundCount: 0,
+  }
+
+  if (existing.running && existing.promise) {
+    return {
+      running: true,
+      lastCompletedAt: existing.lastCompletedAt,
+      foundCount: existing.foundCount,
+    }
+  }
+
+  const now = Date.now()
+  if (!force && existing.lastCompletedAt && now - existing.lastCompletedAt < REMOTE_DISCOVERY_TTL_MS) {
+    return {
+      running: false,
+      lastCompletedAt: existing.lastCompletedAt,
+      foundCount: existing.foundCount,
+    }
+  }
+
+  const entry = {
+    running: true,
+    promise: null,
+    lastCompletedAt: existing.lastCompletedAt,
+    foundCount: existing.foundCount,
+  }
+
+  const task = (async () => {
+    try {
+      if (!githubProbeOptions?.transport) {
+        await detectGitHubAuthStatus({ force }).catch(() => null)
+      }
+      const remoteFound = await discoverRemoteWorkspaces({
+        geminiDir,
+        githubCandidates: githubCandidates ?? undefined,
+        force,
+        githubProbeOptions,
+      })
+      registerDiscoveredItems(dataDir, remoteFound)
+      entry.foundCount = remoteFound.length
+      return remoteFound
+    } catch {
+      return []
+    } finally {
+      entry.running = false
+      entry.lastCompletedAt = Date.now()
+      entry.promise = null
+    }
+  })()
+
+  entry.promise = task
+  remoteDiscoveryStateByKey.set(cacheKey, entry)
+
+  return {
+    running: true,
+    lastCompletedAt: entry.lastCompletedAt,
+    foundCount: entry.foundCount,
+  }
+}
+
+/**
+ * Run full Antigravity Desktop + CLI project discovery (local + remote GitHub when
+ * enabled in Settings) and await both phases. Used by explicit "Auto-Discover" action.
+ */
+export async function syncDiscoveredWorkspaces(dataDir, {
+  force = false,
+  mcpRoots = [],
+  geminiDir = undefined,
+  githubProbeOptions = undefined,
+} = {}) {
+  const localRes = await syncLocalWorkspaces(dataDir, { force, mcpRoots, geminiDir })
+  const settings = loadSettings(dataDir)
+  const includeGitHub = Boolean(settings.remote?.enableGitHubProjects && settings.remote?.autoDiscoverGitHub)
+
+  let remoteFound = []
+  if (includeGitHub) {
+    triggerBackgroundRemoteDiscovery(dataDir, {
+      force,
+      geminiDir,
+      githubCandidates: localRes.githubCandidates,
+      githubProbeOptions,
+    })
+    const cacheKey = `${dataDir}::${geminiDir ?? ''}`
+    const st = remoteDiscoveryStateByKey.get(cacheKey)
+    if (st?.promise) {
+      remoteFound = await st.promise
+    }
+  }
+
+  const seen = new Set(localRes.found.map((f) => normalizeWorkspaceId(f.path)))
+  const combined = [...localRes.found]
+  for (const item of remoteFound) {
+    const id = normalizeWorkspaceId(item.path)
+    if (seen.has(id)) continue
+    seen.add(id)
+    combined.push(item)
+  }
+
+  return { discoveredCount: combined.length, found: combined }
 }
 
 /**
@@ -140,7 +266,10 @@ export function resolveWorkspacePath(explicitPath, settings, mcpRoots = []) {
   }
 
   const known = listKnownWorkspaces(settings)
-  // Prefer v7 projects first
+  // Prefer local v7 projects first for instant startup, then remote v7
+  const preferredLocal = known.find((ws) => ws.bmadVersion === 'v7' && !parseGitHubWorkspace(ws.path) && isWorkspaceReachableSync(ws.path, settings))
+  if (preferredLocal) return preferredLocal.path
+
   const preferred = known.find((ws) => ws.bmadVersion === 'v7' && isWorkspaceReachableSync(ws.path, settings))
   if (preferred) return preferred.path
 
@@ -184,7 +313,10 @@ async function scanWorkspaceById(wsId, settings, { forceRefresh = false, githubO
 
 /**
  * Scan a local or remote GitHub workspace and attach live Antigravity agent
- * overlay + portfolio + settings + remote auth status.
+ * overlay + portfolio + settings + remote auth/discovery status.
+ *
+ * Local discovery runs immediately (< 20ms). Remote GitHub discovery is launched
+ * in the background so initial board load is never blocked by GitHub API calls.
  */
 export async function loadBoardSnapshot({
   dataDir,
@@ -198,16 +330,44 @@ export async function loadBoardSnapshot({
   geminiDir = undefined,
   githubOptions = undefined,
 } = {}) {
-  await syncDiscoveredWorkspaces(dataDir, {
+  // 1. Instant local discovery first (zero network / zero subprocesses)
+  const localDiscovery = await syncLocalWorkspaces(dataDir, {
     force: forceDiscover,
     mcpRoots,
     geminiDir,
+  })
+
+  // 2. Kick off remote GitHub discovery in the background without blocking initial render
+  const remoteDiscovery = triggerBackgroundRemoteDiscovery(dataDir, {
+    force: forceDiscover,
+    geminiDir,
+    githubCandidates: localDiscovery.githubCandidates,
     githubProbeOptions: githubOptions,
   })
 
   let settings = loadSettings(dataDir)
   const resolvedWs = resolveWorkspacePath(workspacePath, settings, mcpRoots)
-  const remoteStatus = await detectGitHubAuthStatus({ force: forceRefresh })
+
+  // Non-blocking remote auth status: use cached status immediately; warm in background if uncached
+  let remoteStatus = getCachedGitHubAuthStatus()
+  if (!remoteStatus) {
+    const hasEnvToken = Boolean((process.env.GITHUB_TOKEN || process.env.GH_TOKEN || '').trim())
+    if (resolvedWs && parseGitHubWorkspace(resolvedWs)) {
+      remoteStatus = await detectGitHubAuthStatus({ force: forceRefresh })
+    } else {
+      void detectGitHubAuthStatus({ force: forceRefresh }).catch(() => null)
+      remoteStatus = {
+        mode: hasEnvToken ? 'env-token' : 'checking',
+        pending: !hasEnvToken,
+        ghAvailable: false,
+        ghAuthenticated: false,
+        hasEnvToken,
+        canAccessPrivate: hasEnvToken,
+      }
+    }
+  } else if (forceRefresh) {
+    void detectGitHubAuthStatus({ force: true }).catch(() => null)
+  }
 
   let project = null
   let remoteError = null
@@ -311,7 +471,7 @@ export async function loadBoardSnapshot({
   })
 
   const portfolio = includePortfolio
-    ? await loadPortfolioSummaries(settings, globalLive, resolvedWs, project, githubOptions)
+    ? await loadPortfolioSummaries(settings, globalLive, resolvedWs, project)
     : []
 
   return {
@@ -322,11 +482,12 @@ export async function loadBoardSnapshot({
     portfolio,
     settings,
     remoteStatus,
+    remoteDiscovery,
     remoteError,
   }
 }
 
-async function loadPortfolioSummaries(settings, globalLive, currentWs, currentProject, githubOptions) {
+async function loadPortfolioSummaries(settings, globalLive, currentWs, currentProject) {
   const known = listKnownWorkspaces(settings).slice(0, 20)
   const activeByWs = new Map()
   for (const ag of globalLive.agents) {
@@ -361,21 +522,70 @@ async function loadPortfolioSummaries(settings, globalLive, currentWs, currentPr
       }
     }
 
-    try {
-      let proj
-      if (id === currentWs && currentProject) {
-        proj = currentProject
-      } else {
-        const { scan } = await scanWorkspaceById(id, settings, { githubOptions })
-        proj = serializeProject(scan, id)
+    // Selected workspace: reuse the already-scanned project (and cache if GitHub)
+    if (id === currentWs && currentProject) {
+      const activeInit = currentProject.initiatives.find((i) => i.slug === currentProject.selectedInitiative)
+        ?? currentProject.initiatives[0]
+        ?? null
+      const summary = {
+        path: id,
+        name: gh ? gh.displayName : ws.name,
+        kind,
+        pinned: ws.pinned,
+        exists: true,
+        version: currentProject.version,
+        activeAgents,
+        initiativesCount: currentProject.initiatives.length,
+        unfinished: activeInit?.health.unfinished ?? 0,
+        contradictions: activeInit?.health.contradictions ?? 0,
+        settled: activeInit?.counts.settled ?? 0,
+        tickets: activeInit?.counts.tickets ?? 0,
+        activeInitiative: activeInit?.slug ?? null,
+        selected: true,
       }
+      if (gh) {
+        remotePortfolioSummaryCache.set(id, { summary, fetchedAt: Date.now() })
+      }
+      return summary
+    }
+
+    // Non-selected remote GitHub repos: NEVER block initial render on remote API scans.
+    // Return cached stats when warm, or a lightweight metadata entry immediately.
+    if (gh) {
+      const cached = remotePortfolioSummaryCache.get(id)
+      if (cached && Date.now() - cached.fetchedAt < REMOTE_PORTFOLIO_CACHE_TTL_MS) {
+        return { ...cached.summary, pinned: ws.pinned, selected: false }
+      }
+      return {
+        path: id,
+        name: gh.displayName,
+        kind: 'github',
+        pinned: ws.pinned,
+        exists: true,
+        version: ws.bmadVersion ?? 'v7',
+        activeAgents: 0,
+        initiativesCount: 0,
+        unfinished: 0,
+        contradictions: 0,
+        settled: 0,
+        tickets: 0,
+        activeInitiative: null,
+        selected: false,
+        remoteStatsDeferred: true,
+      }
+    }
+
+    // Local workspace: fast disk scan
+    try {
+      const { scan } = await scanWorkspaceById(id, settings)
+      const proj = serializeProject(scan, id)
       const activeInit = proj.initiatives.find((i) => i.slug === proj.selectedInitiative)
         ?? proj.initiatives[0]
         ?? null
       return {
         path: id,
-        name: gh ? gh.displayName : ws.name,
-        kind,
+        name: ws.name,
+        kind: 'local',
         pinned: ws.pinned,
         exists: true,
         version: proj.version,
@@ -386,13 +596,13 @@ async function loadPortfolioSummaries(settings, globalLive, currentWs, currentPr
         settled: activeInit?.counts.settled ?? 0,
         tickets: activeInit?.counts.tickets ?? 0,
         activeInitiative: activeInit?.slug ?? null,
-        selected: id === currentWs,
+        selected: false,
       }
     } catch {
       return {
         path: id,
-        name: gh ? gh.displayName : ws.name,
-        kind,
+        name: ws.name,
+        kind: 'local',
         pinned: ws.pinned,
         exists: true,
         version: ws.bmadVersion ?? 'none',
@@ -403,7 +613,7 @@ async function loadPortfolioSummaries(settings, globalLive, currentWs, currentPr
         settled: 0,
         tickets: 0,
         activeInitiative: null,
-        selected: id === currentWs,
+        selected: false,
       }
     }
   }))

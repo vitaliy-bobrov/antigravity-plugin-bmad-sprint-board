@@ -21,6 +21,7 @@ const treeCache = new Map()
 const blobCache = new Map()
 let cachedAuthStatus = null
 let cachedAuthAt = 0
+let authCheckInFlight = null
 const AUTH_CACHE_TTL_MS = 60_000
 
 const OWNER_REPO_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\/[A-Za-z0-9._-]{1,100}$/
@@ -108,48 +109,71 @@ export function isGitHubWorkspaceId(raw) {
 }
 
 /**
+ * Return the cached GitHub auth status synchronously without spawning `gh`,
+ * or null if auth has not been probed yet.
+ */
+export function getCachedGitHubAuthStatus() {
+  if (cachedAuthStatus && Date.now() - cachedAuthAt < AUTH_CACHE_TTL_MS) {
+    return cachedAuthStatus
+  }
+  return null
+}
+
+/**
  * Detect whether `gh` CLI (authenticated) or `GITHUB_TOKEN`/`GH_TOKEN` is available.
- * Cached briefly so UI polling never spawns subprocesses repeatedly.
+ * Cached and deduplicated so UI polling never spawns overlapping subprocesses.
  */
 export async function detectGitHubAuthStatus({ force = false } = {}) {
   const now = Date.now()
   if (!force && cachedAuthStatus && now - cachedAuthAt < AUTH_CACHE_TTL_MS) {
     return cachedAuthStatus
   }
+  if (!force && authCheckInFlight) {
+    return authCheckInFlight
+  }
 
-  const hasEnvToken = Boolean((process.env.GITHUB_TOKEN || process.env.GH_TOKEN || '').trim())
-  let ghAvailable = false
-  let ghAuthenticated = false
+  const run = (async () => {
+    const hasEnvToken = Boolean((process.env.GITHUB_TOKEN || process.env.GH_TOKEN || '').trim())
+    let ghAvailable = false
+    let ghAuthenticated = false
 
-  try {
-    await execFileAsync('gh', ['--version'], { timeout: 3000 })
-    ghAvailable = true
     try {
-      await execFileAsync('gh', ['auth', 'status'], { timeout: 4000 })
-      ghAuthenticated = true
+      await execFileAsync('gh', ['--version'], { timeout: 3000 })
+      ghAvailable = true
+      try {
+        await execFileAsync('gh', ['auth', 'status'], { timeout: 4000 })
+        ghAuthenticated = true
+      } catch {
+        ghAuthenticated = false
+      }
     } catch {
+      ghAvailable = false
       ghAuthenticated = false
     }
-  } catch {
-    ghAvailable = false
-    ghAuthenticated = false
-  }
 
-  const mode = ghAuthenticated
-    ? 'gh-cli'
-    : hasEnvToken
-      ? 'env-token'
-      : 'public-rest'
+    const mode = ghAuthenticated
+      ? 'gh-cli'
+      : hasEnvToken
+        ? 'env-token'
+        : 'public-rest'
 
-  cachedAuthStatus = {
-    mode,
-    ghAvailable,
-    ghAuthenticated,
-    hasEnvToken,
-    canAccessPrivate: ghAuthenticated || hasEnvToken,
+    cachedAuthStatus = {
+      mode,
+      ghAvailable,
+      ghAuthenticated,
+      hasEnvToken,
+      canAccessPrivate: ghAuthenticated || hasEnvToken,
+    }
+    cachedAuthAt = Date.now()
+    return cachedAuthStatus
+  })()
+
+  authCheckInFlight = run
+  try {
+    return await run
+  } finally {
+    if (authCheckInFlight === run) authCheckInFlight = null
   }
-  cachedAuthAt = now
-  return cachedAuthStatus
 }
 
 function getEnvToken() {

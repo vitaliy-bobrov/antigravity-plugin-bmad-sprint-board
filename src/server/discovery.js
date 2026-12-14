@@ -274,14 +274,7 @@ async function discoverFromConversationDb(dbPath, localOut, githubOut) {
   }
 }
 
-/**
- * Discover local and (optionally) remote GitHub workspaces known to Antigravity
- * Desktop, IDE & CLI, returning BMAD v7+ projects first.
- *
- * @param {{ geminiDir?: string, appSupportDirs?: string[], includeGitHub?: boolean, discoverViewer?: boolean, force?: boolean, githubProbeOptions?: object }} [options]
- * @returns {Promise<Array<{ path: string, name: string, kind: 'local' | 'github', bmadVersion: 'v7' | 'v6' | 'none', source: string }>>}
- */
-export async function discoverAntigravityWorkspaces(options = {}) {
+async function collectAntigravityMetadata(options = {}, { collectGitHub = true } = {}) {
   const geminiDir = options.geminiDir
     ? path.resolve(options.geminiDir)
     : path.join(os.homedir(), '.gemini')
@@ -291,35 +284,48 @@ export async function discoverAntigravityWorkspaces(options = {}) {
     ? options.appSupportDirs
     : (options.geminiDir ? [] : defaultAppSupportDirs())
 
-  const includeGitHub = options.includeGitHub !== false
-  const discoverViewer = typeof options.discoverViewer === 'boolean'
-    ? options.discoverViewer
-    : (includeGitHub && !options.geminiDir)
-
   const localCandidates = new Set()
-  const githubCandidates = new Map()
+  const githubCandidates = collectGitHub ? new Map() : null
 
-  discoverFromProjectConfigs(geminiDir, localCandidates, includeGitHub ? githubCandidates : null)
-  discoverFromCliMetadataCache(geminiDir, localCandidates, includeGitHub ? githubCandidates : null)
+  discoverFromProjectConfigs(geminiDir, localCandidates, githubCandidates)
+  discoverFromCliMetadataCache(geminiDir, localCandidates, githubCandidates)
   await discoverFromConversationDb(
     path.join(geminiDir, 'antigravity', 'conversation_summaries.db'),
     localCandidates,
-    includeGitHub ? githubCandidates : null,
+    githubCandidates,
   )
   await discoverFromConversationDb(
     path.join(geminiDir, 'antigravity-cli', 'conversation_summaries.db'),
     localCandidates,
-    includeGitHub ? githubCandidates : null,
+    githubCandidates,
   )
   await discoverFromAppGlobalStorage(appDirs, localCandidates)
 
-  const found = []
-  const seenIds = new Set()
+  return { localCandidates, githubCandidates: githubCandidates ?? new Map() }
+}
 
+function sortDiscoveredWorkspaces(found) {
+  found.sort((a, b) => {
+    if (a.bmadVersion !== b.bmadVersion) return a.bmadVersion === 'v7' ? -1 : 1
+    if (a.kind !== b.kind) return a.kind === 'local' ? -1 : 1
+    return a.name.localeCompare(b.name)
+  })
+  return found
+}
+
+/**
+ * Fast local-only discovery (zero network, zero `gh` subprocesses).
+ * Also returns any GitHub repo candidates referenced in local Antigravity metadata
+ * so a background remote discovery pass can probe them without re-reading SQLite.
+ */
+export async function discoverLocalWorkspaces(options = {}) {
+  const { localCandidates, githubCandidates } = await collectAntigravityMetadata(options, {
+    collectGitHub: options.includeGitHub !== false,
+  })
+  const found = []
   for (const dirPath of localCandidates) {
     const bmadVersion = detectBmadQuick(dirPath)
     if (bmadVersion !== 'none') {
-      seenIds.add(dirPath)
       found.push({
         path: dirPath,
         name: path.basename(dirPath),
@@ -329,6 +335,28 @@ export async function discoverAntigravityWorkspaces(options = {}) {
       })
     }
   }
+  sortDiscoveredWorkspaces(found)
+  return { found, githubCandidates }
+}
+
+/**
+ * Remote GitHub discovery (GraphQL viewer repos + probing GitHub candidates).
+ * Intended to run asynchronously in the background after local projects are rendered,
+ * or awaited on explicit user "Auto-Discover" action.
+ */
+export async function discoverRemoteWorkspaces(options = {}) {
+  const discoverViewer = typeof options.discoverViewer === 'boolean'
+    ? options.discoverViewer
+    : !options.geminiDir
+
+  let githubCandidates = options.githubCandidates
+  if (!githubCandidates) {
+    const meta = await collectAntigravityMetadata(options, { collectGitHub: true })
+    githubCandidates = meta.githubCandidates
+  }
+
+  const found = []
+  const seenIds = new Set()
 
   // 1. Single-query GitHub GraphQL discovery across viewer's recent repos (private + public)
   if (discoverViewer) {
@@ -344,7 +372,7 @@ export async function discoverAntigravityWorkspaces(options = {}) {
   }
 
   // 2. Probe any additional GitHub repos referenced in local Antigravity configs/DB
-  if (includeGitHub && githubCandidates.size > 0) {
+  if (githubCandidates && githubCandidates.size > 0) {
     const remoteTargets = [...githubCandidates.values()]
       .filter((t) => !seenIds.has(t.id))
       .slice(0, 12)
@@ -368,13 +396,40 @@ export async function discoverAntigravityWorkspaces(options = {}) {
     }
   }
 
-  // Prefer v7 projects over v6, then local before remote
-  found.sort((a, b) => {
-    if (a.bmadVersion !== b.bmadVersion) return a.bmadVersion === 'v7' ? -1 : 1
-    if (a.kind !== b.kind) return a.kind === 'local' ? -1 : 1
-    return a.name.localeCompare(b.name)
+  return sortDiscoveredWorkspaces(found)
+}
+
+/**
+ * Discover local and (optionally) remote GitHub workspaces known to Antigravity
+ * Desktop, IDE & CLI, returning BMAD v7+ projects first.
+ *
+ * @param {{ geminiDir?: string, appSupportDirs?: string[], includeGitHub?: boolean, discoverViewer?: boolean, force?: boolean, githubProbeOptions?: object }} [options]
+ * @returns {Promise<Array<{ path: string, name: string, kind: 'local' | 'github', bmadVersion: 'v7' | 'v6' | 'none', source: string }>>}
+ */
+export async function discoverAntigravityWorkspaces(options = {}) {
+  const includeGitHub = options.includeGitHub !== false
+  const { found: localFound, githubCandidates } = await discoverLocalWorkspaces({
+    ...options,
+    includeGitHub,
   })
-  return found
+
+  if (!includeGitHub) {
+    return localFound
+  }
+
+  const remoteFound = await discoverRemoteWorkspaces({
+    ...options,
+    githubCandidates,
+  })
+
+  const seenIds = new Set(localFound.map((f) => f.path))
+  const combined = [...localFound]
+  for (const item of remoteFound) {
+    if (seenIds.has(item.path)) continue
+    seenIds.add(item.path)
+    combined.push(item)
+  }
+  return sortDiscoveredWorkspaces(combined)
 }
 
 /**

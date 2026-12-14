@@ -37812,6 +37812,7 @@ var treeCache = /* @__PURE__ */ new Map();
 var blobCache = /* @__PURE__ */ new Map();
 var cachedAuthStatus = null;
 var cachedAuthAt = 0;
+var authCheckInFlight = null;
 var AUTH_CACHE_TTL_MS = 6e4;
 var OWNER_REPO_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\/[A-Za-z0-9._-]{1,100}$/;
 function parseGitHubWorkspace(raw) {
@@ -37876,37 +37877,54 @@ function parseGitHubWorkspace(raw) {
     webUrl: `https://github.com/${owner}/${repo}${ref ? `/tree/${encodeURIComponent(ref)}` : ""}`
   };
 }
+function getCachedGitHubAuthStatus() {
+  if (cachedAuthStatus && Date.now() - cachedAuthAt < AUTH_CACHE_TTL_MS) {
+    return cachedAuthStatus;
+  }
+  return null;
+}
 async function detectGitHubAuthStatus({ force = false } = {}) {
   const now = Date.now();
   if (!force && cachedAuthStatus && now - cachedAuthAt < AUTH_CACHE_TTL_MS) {
     return cachedAuthStatus;
   }
-  const hasEnvToken = Boolean((process.env.GITHUB_TOKEN || process.env.GH_TOKEN || "").trim());
-  let ghAvailable = false;
-  let ghAuthenticated = false;
-  try {
-    await execFileAsync("gh", ["--version"], { timeout: 3e3 });
-    ghAvailable = true;
+  if (!force && authCheckInFlight) {
+    return authCheckInFlight;
+  }
+  const run = (async () => {
+    const hasEnvToken = Boolean((process.env.GITHUB_TOKEN || process.env.GH_TOKEN || "").trim());
+    let ghAvailable = false;
+    let ghAuthenticated = false;
     try {
-      await execFileAsync("gh", ["auth", "status"], { timeout: 4e3 });
-      ghAuthenticated = true;
+      await execFileAsync("gh", ["--version"], { timeout: 3e3 });
+      ghAvailable = true;
+      try {
+        await execFileAsync("gh", ["auth", "status"], { timeout: 4e3 });
+        ghAuthenticated = true;
+      } catch {
+        ghAuthenticated = false;
+      }
     } catch {
+      ghAvailable = false;
       ghAuthenticated = false;
     }
-  } catch {
-    ghAvailable = false;
-    ghAuthenticated = false;
+    const mode = ghAuthenticated ? "gh-cli" : hasEnvToken ? "env-token" : "public-rest";
+    cachedAuthStatus = {
+      mode,
+      ghAvailable,
+      ghAuthenticated,
+      hasEnvToken,
+      canAccessPrivate: ghAuthenticated || hasEnvToken
+    };
+    cachedAuthAt = Date.now();
+    return cachedAuthStatus;
+  })();
+  authCheckInFlight = run;
+  try {
+    return await run;
+  } finally {
+    if (authCheckInFlight === run) authCheckInFlight = null;
   }
-  const mode = ghAuthenticated ? "gh-cli" : hasEnvToken ? "env-token" : "public-rest";
-  cachedAuthStatus = {
-    mode,
-    ghAvailable,
-    ghAuthenticated,
-    hasEnvToken,
-    canAccessPrivate: ghAuthenticated || hasEnvToken
-  };
-  cachedAuthAt = now;
-  return cachedAuthStatus;
 }
 function getEnvToken() {
   return (process.env.GITHUB_TOKEN || process.env.GH_TOKEN || "").trim() || null;
@@ -39215,32 +39233,42 @@ async function discoverFromConversationDb(dbPath, localOut, githubOut) {
   } catch {
   }
 }
-async function discoverAntigravityWorkspaces(options = {}) {
+async function collectAntigravityMetadata(options = {}, { collectGitHub = true } = {}) {
   const geminiDir = options.geminiDir ? path5.resolve(options.geminiDir) : path5.join(os2.homedir(), ".gemini");
   const appDirs = Array.isArray(options.appSupportDirs) ? options.appSupportDirs : options.geminiDir ? [] : defaultAppSupportDirs();
-  const includeGitHub = options.includeGitHub !== false;
-  const discoverViewer = typeof options.discoverViewer === "boolean" ? options.discoverViewer : includeGitHub && !options.geminiDir;
   const localCandidates = /* @__PURE__ */ new Set();
-  const githubCandidates = /* @__PURE__ */ new Map();
-  discoverFromProjectConfigs(geminiDir, localCandidates, includeGitHub ? githubCandidates : null);
-  discoverFromCliMetadataCache(geminiDir, localCandidates, includeGitHub ? githubCandidates : null);
+  const githubCandidates = collectGitHub ? /* @__PURE__ */ new Map() : null;
+  discoverFromProjectConfigs(geminiDir, localCandidates, githubCandidates);
+  discoverFromCliMetadataCache(geminiDir, localCandidates, githubCandidates);
   await discoverFromConversationDb(
     path5.join(geminiDir, "antigravity", "conversation_summaries.db"),
     localCandidates,
-    includeGitHub ? githubCandidates : null
+    githubCandidates
   );
   await discoverFromConversationDb(
     path5.join(geminiDir, "antigravity-cli", "conversation_summaries.db"),
     localCandidates,
-    includeGitHub ? githubCandidates : null
+    githubCandidates
   );
   await discoverFromAppGlobalStorage(appDirs, localCandidates);
+  return { localCandidates, githubCandidates: githubCandidates ?? /* @__PURE__ */ new Map() };
+}
+function sortDiscoveredWorkspaces(found) {
+  found.sort((a, b) => {
+    if (a.bmadVersion !== b.bmadVersion) return a.bmadVersion === "v7" ? -1 : 1;
+    if (a.kind !== b.kind) return a.kind === "local" ? -1 : 1;
+    return a.name.localeCompare(b.name);
+  });
+  return found;
+}
+async function discoverLocalWorkspaces(options = {}) {
+  const { localCandidates, githubCandidates } = await collectAntigravityMetadata(options, {
+    collectGitHub: options.includeGitHub !== false
+  });
   const found = [];
-  const seenIds = /* @__PURE__ */ new Set();
   for (const dirPath of localCandidates) {
     const bmadVersion = detectBmadQuick(dirPath);
     if (bmadVersion !== "none") {
-      seenIds.add(dirPath);
       found.push({
         path: dirPath,
         name: path5.basename(dirPath),
@@ -39250,6 +39278,18 @@ async function discoverAntigravityWorkspaces(options = {}) {
       });
     }
   }
+  sortDiscoveredWorkspaces(found);
+  return { found, githubCandidates };
+}
+async function discoverRemoteWorkspaces(options = {}) {
+  const discoverViewer = typeof options.discoverViewer === "boolean" ? options.discoverViewer : !options.geminiDir;
+  let githubCandidates = options.githubCandidates;
+  if (!githubCandidates) {
+    const meta3 = await collectAntigravityMetadata(options, { collectGitHub: true });
+    githubCandidates = meta3.githubCandidates;
+  }
+  const found = [];
+  const seenIds = /* @__PURE__ */ new Set();
   if (discoverViewer) {
     const viewerRepos = await discoverViewerBmadRepos({
       force: Boolean(options.force),
@@ -39261,7 +39301,7 @@ async function discoverAntigravityWorkspaces(options = {}) {
       found.push(item);
     }
   }
-  if (includeGitHub && githubCandidates.size > 0) {
+  if (githubCandidates && githubCandidates.size > 0) {
     const remoteTargets = [...githubCandidates.values()].filter((t) => !seenIds.has(t.id)).slice(0, 12);
     if (remoteTargets.length > 0) {
       const probed = await mapLimit(remoteTargets, 4, async (target) => {
@@ -39282,12 +39322,7 @@ async function discoverAntigravityWorkspaces(options = {}) {
       }
     }
   }
-  found.sort((a, b) => {
-    if (a.bmadVersion !== b.bmadVersion) return a.bmadVersion === "v7" ? -1 : 1;
-    if (a.kind !== b.kind) return a.kind === "local" ? -1 : 1;
-    return a.name.localeCompare(b.name);
-  });
-  return found;
+  return sortDiscoveredWorkspaces(found);
 }
 function scanDirectoryForBmad(rootDir, { maxDepth = 3, maxResults = 30 } = {}) {
   const start = path5.resolve(rootDir);
@@ -39333,8 +39368,12 @@ function scanDirectoryForBmad(rootDir, { maxDepth = 3, maxResults = 30 } = {}) {
 
 // src/server/workspace.js
 var MAX_PREVIEW_BYTES = 64 * 1024;
-var DISCOVERY_TTL_MS = 15e3;
-var lastDiscoveryByDataDir = /* @__PURE__ */ new Map();
+var LOCAL_DISCOVERY_TTL_MS = 15e3;
+var REMOTE_DISCOVERY_TTL_MS = 6e4;
+var REMOTE_PORTFOLIO_CACHE_TTL_MS = 5 * 6e4;
+var lastLocalDiscoveryByKey = /* @__PURE__ */ new Map();
+var remoteDiscoveryStateByKey = /* @__PURE__ */ new Map();
+var remotePortfolioSummaryCache = /* @__PURE__ */ new Map();
 function existsDirSync(p) {
   try {
     return fsSync.statSync(p).isDirectory();
@@ -39349,25 +39388,30 @@ function isWorkspaceReachableSync(wsId, settings) {
   }
   return existsDirSync(wsId);
 }
-async function syncDiscoveredWorkspaces(dataDir, {
+function registerDiscoveredItems(dataDir, items) {
+  for (const item of items) {
+    recordWorkspace(dataDir, item.path, {
+      bmadVersion: item.bmadVersion,
+      selectIfEmpty: item.bmadVersion === "v7"
+    });
+  }
+}
+async function syncLocalWorkspaces(dataDir, {
   force = false,
   mcpRoots = [],
-  geminiDir = void 0,
-  githubProbeOptions = void 0
+  geminiDir = void 0
 } = {}) {
   const settings = loadSettings(dataDir);
   const includeGitHub = Boolean(settings.remote?.enableGitHubProjects && settings.remote?.autoDiscoverGitHub);
-  const cacheKey = `${dataDir}::${geminiDir ?? ""}::${includeGitHub ? "gh" : "local"}`;
+  const cacheKey = `${dataDir}::${geminiDir ?? ""}`;
   const now = Date.now();
-  if (!force && now - (lastDiscoveryByDataDir.get(cacheKey) ?? 0) < DISCOVERY_TTL_MS) {
-    return { discoveredCount: 0, found: [] };
+  if (!force && now - (lastLocalDiscoveryByKey.get(cacheKey) ?? 0) < LOCAL_DISCOVERY_TTL_MS) {
+    return { discoveredCount: 0, found: [], githubCandidates: null };
   }
-  lastDiscoveryByDataDir.set(cacheKey, now);
-  const found = await discoverAntigravityWorkspaces({
+  lastLocalDiscoveryByKey.set(cacheKey, now);
+  const { found, githubCandidates } = await discoverLocalWorkspaces({
     geminiDir,
-    includeGitHub,
-    force,
-    githubProbeOptions
+    includeGitHub
   });
   const extraCandidates = [...mcpRoots ?? []];
   if (existsDirSync(process.cwd())) extraCandidates.push(process.cwd());
@@ -39381,13 +39425,109 @@ async function syncDiscoveredWorkspaces(dataDir, {
       found.push({ path: abs, name: path6.basename(abs), kind: "local", bmadVersion: ver, source: "root" });
     }
   }
-  for (const item of found) {
-    recordWorkspace(dataDir, item.path, {
-      bmadVersion: item.bmadVersion,
-      selectIfEmpty: item.bmadVersion === "v7"
-    });
+  registerDiscoveredItems(dataDir, found);
+  return { discoveredCount: found.length, found, githubCandidates };
+}
+function triggerBackgroundRemoteDiscovery(dataDir, {
+  force = false,
+  geminiDir = void 0,
+  githubCandidates = void 0,
+  githubProbeOptions = void 0
+} = {}) {
+  const settings = loadSettings(dataDir);
+  if (!settings.remote?.enableGitHubProjects || !settings.remote?.autoDiscoverGitHub) {
+    return { running: false, lastCompletedAt: null, foundCount: 0 };
   }
-  return { discoveredCount: found.length, found };
+  const cacheKey = `${dataDir}::${geminiDir ?? ""}`;
+  const existing = remoteDiscoveryStateByKey.get(cacheKey) ?? {
+    running: false,
+    promise: null,
+    lastCompletedAt: null,
+    foundCount: 0
+  };
+  if (existing.running && existing.promise) {
+    return {
+      running: true,
+      lastCompletedAt: existing.lastCompletedAt,
+      foundCount: existing.foundCount
+    };
+  }
+  const now = Date.now();
+  if (!force && existing.lastCompletedAt && now - existing.lastCompletedAt < REMOTE_DISCOVERY_TTL_MS) {
+    return {
+      running: false,
+      lastCompletedAt: existing.lastCompletedAt,
+      foundCount: existing.foundCount
+    };
+  }
+  const entry = {
+    running: true,
+    promise: null,
+    lastCompletedAt: existing.lastCompletedAt,
+    foundCount: existing.foundCount
+  };
+  const task = (async () => {
+    try {
+      if (!githubProbeOptions?.transport) {
+        await detectGitHubAuthStatus({ force }).catch(() => null);
+      }
+      const remoteFound = await discoverRemoteWorkspaces({
+        geminiDir,
+        githubCandidates: githubCandidates ?? void 0,
+        force,
+        githubProbeOptions
+      });
+      registerDiscoveredItems(dataDir, remoteFound);
+      entry.foundCount = remoteFound.length;
+      return remoteFound;
+    } catch {
+      return [];
+    } finally {
+      entry.running = false;
+      entry.lastCompletedAt = Date.now();
+      entry.promise = null;
+    }
+  })();
+  entry.promise = task;
+  remoteDiscoveryStateByKey.set(cacheKey, entry);
+  return {
+    running: true,
+    lastCompletedAt: entry.lastCompletedAt,
+    foundCount: entry.foundCount
+  };
+}
+async function syncDiscoveredWorkspaces(dataDir, {
+  force = false,
+  mcpRoots = [],
+  geminiDir = void 0,
+  githubProbeOptions = void 0
+} = {}) {
+  const localRes = await syncLocalWorkspaces(dataDir, { force, mcpRoots, geminiDir });
+  const settings = loadSettings(dataDir);
+  const includeGitHub = Boolean(settings.remote?.enableGitHubProjects && settings.remote?.autoDiscoverGitHub);
+  let remoteFound = [];
+  if (includeGitHub) {
+    triggerBackgroundRemoteDiscovery(dataDir, {
+      force,
+      geminiDir,
+      githubCandidates: localRes.githubCandidates,
+      githubProbeOptions
+    });
+    const cacheKey = `${dataDir}::${geminiDir ?? ""}`;
+    const st = remoteDiscoveryStateByKey.get(cacheKey);
+    if (st?.promise) {
+      remoteFound = await st.promise;
+    }
+  }
+  const seen = new Set(localRes.found.map((f) => normalizeWorkspaceId(f.path)));
+  const combined = [...localRes.found];
+  for (const item of remoteFound) {
+    const id = normalizeWorkspaceId(item.path);
+    if (seen.has(id)) continue;
+    seen.add(id);
+    combined.push(item);
+  }
+  return { discoveredCount: combined.length, found: combined };
 }
 function scanAndRegisterFolder(dataDir, rawFolderPath, { maxDepth = 3 } = {}) {
   if (parseGitHubWorkspace(rawFolderPath)) {
@@ -39417,6 +39557,8 @@ function resolveWorkspacePath(explicitPath, settings, mcpRoots = []) {
     return settings.workspaces.selectedWorkspace;
   }
   const known = listKnownWorkspaces(settings);
+  const preferredLocal = known.find((ws) => ws.bmadVersion === "v7" && !parseGitHubWorkspace(ws.path) && isWorkspaceReachableSync(ws.path, settings));
+  if (preferredLocal) return preferredLocal.path;
   const preferred = known.find((ws) => ws.bmadVersion === "v7" && isWorkspaceReachableSync(ws.path, settings));
   if (preferred) return preferred.path;
   for (const ws of known) {
@@ -39463,15 +39605,38 @@ async function loadBoardSnapshot({
   geminiDir = void 0,
   githubOptions = void 0
 } = {}) {
-  await syncDiscoveredWorkspaces(dataDir, {
+  const localDiscovery = await syncLocalWorkspaces(dataDir, {
     force: forceDiscover,
     mcpRoots,
+    geminiDir
+  });
+  const remoteDiscovery = triggerBackgroundRemoteDiscovery(dataDir, {
+    force: forceDiscover,
     geminiDir,
+    githubCandidates: localDiscovery.githubCandidates,
     githubProbeOptions: githubOptions
   });
   let settings = loadSettings(dataDir);
   const resolvedWs = resolveWorkspacePath(workspacePath, settings, mcpRoots);
-  const remoteStatus = await detectGitHubAuthStatus({ force: forceRefresh });
+  let remoteStatus = getCachedGitHubAuthStatus();
+  if (!remoteStatus) {
+    const hasEnvToken = Boolean((process.env.GITHUB_TOKEN || process.env.GH_TOKEN || "").trim());
+    if (resolvedWs && parseGitHubWorkspace(resolvedWs)) {
+      remoteStatus = await detectGitHubAuthStatus({ force: forceRefresh });
+    } else {
+      void detectGitHubAuthStatus({ force: forceRefresh }).catch(() => null);
+      remoteStatus = {
+        mode: hasEnvToken ? "env-token" : "checking",
+        pending: !hasEnvToken,
+        ghAvailable: false,
+        ghAuthenticated: false,
+        hasEnvToken,
+        canAccessPrivate: hasEnvToken
+      };
+    }
+  } else if (forceRefresh) {
+    void detectGitHubAuthStatus({ force: true }).catch(() => null);
+  }
   let project = null;
   let remoteError = null;
   if (resolvedWs) {
@@ -39561,7 +39726,7 @@ async function loadBoardSnapshot({
     workspacePath: null,
     staleTimeoutSec: settings.live.staleAgentTimeoutSec
   });
-  const portfolio = includePortfolio ? await loadPortfolioSummaries(settings, globalLive, resolvedWs, project, githubOptions) : [];
+  const portfolio = includePortfolio ? await loadPortfolioSummaries(settings, globalLive, resolvedWs, project) : [];
   return {
     view: view ?? null,
     project,
@@ -39570,10 +39735,11 @@ async function loadBoardSnapshot({
     portfolio,
     settings,
     remoteStatus,
+    remoteDiscovery,
     remoteError
   };
 }
-async function loadPortfolioSummaries(settings, globalLive, currentWs, currentProject, githubOptions) {
+async function loadPortfolioSummaries(settings, globalLive, currentWs, currentProject) {
   const known = listKnownWorkspaces(settings).slice(0, 20);
   const activeByWs = /* @__PURE__ */ new Map();
   for (const ag of globalLive.agents) {
@@ -39605,19 +39771,60 @@ async function loadPortfolioSummaries(settings, globalLive, currentWs, currentPr
         selected: id === currentWs
       };
     }
-    try {
-      let proj;
-      if (id === currentWs && currentProject) {
-        proj = currentProject;
-      } else {
-        const { scan } = await scanWorkspaceById(id, settings, { githubOptions });
-        proj = serializeProject(scan, id);
-      }
-      const activeInit = proj.initiatives.find((i) => i.slug === proj.selectedInitiative) ?? proj.initiatives[0] ?? null;
-      return {
+    if (id === currentWs && currentProject) {
+      const activeInit = currentProject.initiatives.find((i) => i.slug === currentProject.selectedInitiative) ?? currentProject.initiatives[0] ?? null;
+      const summary = {
         path: id,
         name: gh ? gh.displayName : ws.name,
         kind,
+        pinned: ws.pinned,
+        exists: true,
+        version: currentProject.version,
+        activeAgents,
+        initiativesCount: currentProject.initiatives.length,
+        unfinished: activeInit?.health.unfinished ?? 0,
+        contradictions: activeInit?.health.contradictions ?? 0,
+        settled: activeInit?.counts.settled ?? 0,
+        tickets: activeInit?.counts.tickets ?? 0,
+        activeInitiative: activeInit?.slug ?? null,
+        selected: true
+      };
+      if (gh) {
+        remotePortfolioSummaryCache.set(id, { summary, fetchedAt: Date.now() });
+      }
+      return summary;
+    }
+    if (gh) {
+      const cached2 = remotePortfolioSummaryCache.get(id);
+      if (cached2 && Date.now() - cached2.fetchedAt < REMOTE_PORTFOLIO_CACHE_TTL_MS) {
+        return { ...cached2.summary, pinned: ws.pinned, selected: false };
+      }
+      return {
+        path: id,
+        name: gh.displayName,
+        kind: "github",
+        pinned: ws.pinned,
+        exists: true,
+        version: ws.bmadVersion ?? "v7",
+        activeAgents: 0,
+        initiativesCount: 0,
+        unfinished: 0,
+        contradictions: 0,
+        settled: 0,
+        tickets: 0,
+        activeInitiative: null,
+        selected: false,
+        remoteStatsDeferred: true
+      };
+    }
+    try {
+      const { scan } = await scanWorkspaceById(id, settings);
+      const proj = serializeProject(scan, id);
+      const activeInit = proj.initiatives.find((i) => i.slug === proj.selectedInitiative) ?? proj.initiatives[0] ?? null;
+      return {
+        path: id,
+        name: ws.name,
+        kind: "local",
         pinned: ws.pinned,
         exists: true,
         version: proj.version,
@@ -39628,13 +39835,13 @@ async function loadPortfolioSummaries(settings, globalLive, currentWs, currentPr
         settled: activeInit?.counts.settled ?? 0,
         tickets: activeInit?.counts.tickets ?? 0,
         activeInitiative: activeInit?.slug ?? null,
-        selected: id === currentWs
+        selected: false
       };
     } catch {
       return {
         path: id,
-        name: gh ? gh.displayName : ws.name,
-        kind,
+        name: ws.name,
+        kind: "local",
         pinned: ws.pinned,
         exists: true,
         version: ws.bmadVersion ?? "none",
@@ -39645,7 +39852,7 @@ async function loadPortfolioSummaries(settings, globalLive, currentWs, currentPr
         settled: 0,
         tickets: 0,
         activeInitiative: null,
-        selected: id === currentWs
+        selected: false
       };
     }
   }));
@@ -39829,7 +40036,7 @@ function createBmadServer(options = {}) {
   };
   const server = new McpServer({
     name: "bmad-sprint-board",
-    version: "1.1.2"
+    version: "1.1.3"
   });
   let cachedRoots = [];
   async function refreshMcpRoots() {
