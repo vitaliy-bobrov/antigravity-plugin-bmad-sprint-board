@@ -131,7 +131,7 @@ const state = {
   error: null,
 }
 
-const app = new App({ name: 'BMAD Sprint Board', version: '1.1.7' })
+const app = new App({ name: 'BMAD Sprint Board', version: '1.2.0' })
 let connectPromise = null
 
 function extractPayload(raw) {

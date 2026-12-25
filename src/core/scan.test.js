@@ -193,3 +193,29 @@ test('an initiative at the output root is still read, and belongs to no program'
   assert.equal(loose.program, undefined)
   assert.equal(result.programs.length, 1)
 })
+
+test('BMAD v7.3: standalone top-level epic-* container and backlog/ are scanned cleanly', async () => {
+  const { detectInitiative } = await import('./detect.js')
+  const result = await scanProject(face({
+    '_bmad/config.toml': '[core]\noutput_folder = "{project-root}/_bmad-output"\n',
+    '_bmad-output/epic-solo/epic-solo.md': "---\ntype: epic\ntitle: 'Solo Epic'\n---\n\n## Requirements\n\n- REQ-01 (OKR-1): Emit receipt.\n",
+    '_bmad-output/epic-solo/tickets/tickets.toml': '[[entry]]\nid = 1\ntype = "story"\ntitle = "Emit receipt"\ncovers = ["REQ-01"]\n',
+    '_bmad-output/epic-solo/tickets/story-emit-receipt-result.md': "---\nticket: 1\nstatus: built\nbaseline_revision: 'abc1234'\n---\n",
+    '_bmad-output/backlog/bug-login.md': "---\ntype: bug\ntitle: 'Fix login'\n---\n",
+    '_bmad-output/backlog/bug-login-result.md': "---\nticket: bug-login\nstatus: in-progress\n---\n",
+  }))
+  assert.equal(result.version, 'v7')
+  const solo = result.initiatives.find((i) => i.slug === 'epic-solo')
+  assert.ok(solo, 'standalone epic should be discovered')
+  assert.equal(solo.standaloneEpic, true)
+  assert.equal(solo.epics[0].tickets[0].plan.baseline, 'abc1234')
+  assert.equal(solo.epics[0].tickets[0].status, 'review')
+  assert.equal(detectInitiative(solo).gaps.filter((g) => g.id === 'REQ').length, 0)
+
+  const backlog = result.initiatives.find((i) => i.slug === 'backlog')
+  assert.ok(backlog, 'backlog should be discovered')
+  assert.equal(backlog.isBacklog, true)
+  assert.equal(backlog.counts.tickets, 1)
+  assert.equal(backlog.epics[0].tickets[0].status, 'in-progress')
+  assert.equal(detectInitiative(backlog).gaps.filter((g) => g.id === 'L2' || g.id === 'E1').length, 0)
+})

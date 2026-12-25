@@ -551,3 +551,138 @@ test('U2 reports the components nothing names', () => {
   assert.ok(u2, 'U2 fired')
   assert.match(u2.evidence, /1 component pattern/)
 })
+
+test('U1 stays quiet when an epic file itself cites the UX run', () => {
+  const model = buildInitiative({
+    slug: 'x', dir: 'd',
+    ticket: "---\ntype: initiative\ntitle: 'X'\nstatus: 'in-progress'\n---\n",
+    ux: { run: 'ux-the-run', experience: '## Component Patterns\n\n### Reserve Button\n' },
+    epics: [{
+      id: 1, slug: 'epic-a', title: 'A', folder: 'f',
+      ticket: "---\ntype: epic\ntitle: 'A'\nstatus: 'in-progress'\n---\n\nSee `ux-the-run/DESIGN.md`.\n",
+      storyIndex: storyIndex(1), files: [leaf(1, 'done')],
+    }],
+  })
+  assert.equal(model.ux.claimed, true)
+  assert.equal(detectInitiative(model).gaps.filter((g) => g.id === 'U1').length, 0)
+})
+
+test('REQ ignores requirements marked Parked or Dropped in ## Notes', () => {
+  const model = buildInitiative({
+    slug: 'x', dir: 'd',
+    ticket: `## Requirements
+
+- REQ-01 (OKR-1): Active requirement.
+- REQ-02 (OKR-2): Deferred requirement.
+
+## Notes
+
+- Parked: REQ-02 deferred to phase 2.
+`,
+    epics: [{
+      id: 1, slug: 'epic-a', title: 'A', folder: 'f', covers: ['REQ-01'],
+      ticket: "---\ntype: epic\ntitle: 'A'\nstatus: 'in-progress'\n---\n",
+      storyIndex: storyIndex(1), files: [leaf(1, 'done')],
+    }],
+  })
+  assert.deepEqual(model.parkedIds, ['REQ-02'])
+  assert.equal(detectInitiative(model).gaps.filter((g) => g.id === 'REQ').length, 0)
+})
+
+test('nextStep follows BMAD v7.3 dependency rules: review meets after, dropped blocks, blocked skipped, epic after waits for done', () => {
+  const model = buildInitiative({
+    slug: 'x', dir: 'd',
+    ticket: "---\ntype: initiative\ntitle: 'X'\n---\n",
+    epics: [
+      {
+        id: 1, slug: 'epic-one', title: 'One', folder: 'a',
+        storyIndex: `[[entry]]
+id = "1"
+type = "story"
+title = "Blocked one"
+[[entry]]
+id = "2"
+type = "story"
+title = "Dropped dep"
+[[entry]]
+id = "3"
+type = "story"
+title = "Waits on dropped"
+after = ["1.2"]
+[[entry]]
+id = "4"
+type = "story"
+title = "Built dep"
+[[entry]]
+id = "5"
+type = "story"
+title = "Waits on built"
+after = ["1.4"]`,
+        files: [leaf(1, 'blocked'), leaf(2, 'dropped'), leaf(3, ''), leaf(4, 'built'), leaf(5, '')],
+      },
+      {
+        id: 2, slug: 'epic-two', title: 'Two', folder: 'b', after: ['epic-one'],
+        storyIndex: storyIndex(1), files: [leaf(1, '')],
+      },
+    ],
+  })
+  // 1.4 is in `review` (`built`), so continue picks 1.4 (not blocked 1.1)
+  assert.equal(nextStep(model).ticket.ref, '1.4')
+
+  const modelReady = buildInitiative({
+    slug: 'x', dir: 'd',
+    ticket: "---\ntype: initiative\ntitle: 'X'\n---\n",
+    epics: [
+      {
+        id: 1, slug: 'epic-one', title: 'One', folder: 'a',
+        storyIndex: `[[entry]]
+id = "1"
+type = "story"
+title = "Dropped dep"
+[[entry]]
+id = "2"
+type = "story"
+title = "Waits on dropped"
+after = ["1.1"]`,
+        files: [leaf(1, 'dropped'), leaf(2, '')],
+      },
+      {
+        id: 2, slug: 'epic-two', title: 'Two', folder: 'b',
+        ticket: "---\ntype: epic\ntitle: 'Two'\nafter: [epic-one]\n---\n",
+        storyIndex: storyIndex(1), files: [leaf(1, '')],
+      },
+      {
+        id: 3, slug: 'epic-three', title: 'Three', folder: 'c',
+        storyIndex: storyIndex(1), files: [leaf(1, '')],
+      },
+    ],
+  })
+  // 1.2 waits on dropped 1.1; 2.1 waits on epic-one (not done); 3.1 is ready.
+  const next = nextStep(modelReady)
+  assert.equal(next.kind, 'start')
+  assert.equal(next.ticket.ref, '3.1')
+})
+
+test('serializeInitiative exposes openPatches as untickedReviewPatches and baseline_revision', async () => {
+  const { serializeInitiative } = await import('./serialize.js')
+  const model = buildInitiative({
+    slug: 'x', dir: 'd',
+    ticket: "---\ntype: initiative\ntitle: 'X'\nstatus: 'in-progress'\n---\n",
+    epics: [{
+      id: 1, slug: 'epic-a', title: 'A', folder: 'f',
+      ticket: "---\ntype: epic\ntitle: 'A'\nstatus: 'in-progress'\n---\n",
+      storyIndex: storyIndex(1),
+      files: [
+        leaf(1, 'done'),
+        {
+          path: `${DIR}/story-ticket-1-result.md`,
+          text: "---\nticket: '1'\nstatus: 'done'\nbaseline_revision: 'deadbeef'\n---\n"
+            + '\n- [ ] [Review][Patch] fix edge case\n- [ ] [Review][Patch] add test\n',
+        },
+      ],
+    }],
+  })
+  const serialized = serializeInitiative(model)
+  assert.equal(serialized.epics[0].tickets[0].untickedReviewPatches, 2)
+  assert.equal(serialized.epics[0].tickets[0].baseline, 'deadbeef')
+})

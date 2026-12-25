@@ -86,10 +86,12 @@ export function detectInitiative(initiative) {
 
   // A requirement nothing claims to cover was never planned. It is not "not
   // done": no ticket exists that could have done it, which is a planning gap and
-  // reads differently from unfinished work.
+  // reads differently from unfinished work. IDs marked Parked/Dropped under
+  // `## Notes` are excluded, matching BMAD v7.3 `tickets.py trace`.
+  const parked = new Set(initiative.parkedIds ?? [])
   const coverage = coverageOf(initiative)
   const uncovered = (initiative.requirements ?? [])
-    .filter((requirement) => coverageState(coverage.get(requirement.id)) === 'uncovered')
+    .filter((requirement) => !parked.has(requirement.id) && coverageState(coverage.get(requirement.id)) === 'uncovered')
   if (uncovered.length > 0) {
     gaps.push(gap({
       id: 'REQ',
@@ -246,8 +248,11 @@ export function detectInitiative(initiative) {
 
   // A leaf the index does not list is a ticket the store knows and the plan does
   // not, which is the inverse of an orphan: work exists that nothing schedules.
-  const unlisted = initiative.epics.flatMap((epic) =>
-    epic.tickets.filter((ticket) => ticket.unlisted === true).map((ticket) => ({ epic, ticket })))
+  // Brownfield `backlog/` folders intentionally have no `tickets.toml` index.
+  const unlisted = initiative.isBacklog
+    ? []
+    : initiative.epics.flatMap((epic) =>
+      epic.tickets.filter((ticket) => ticket.unlisted === true).map((ticket) => ({ epic, ticket })))
   if (unlisted.length > 0) {
     gaps.push(gap({
       id: 'L2',
@@ -386,7 +391,7 @@ export function detectUnslicedEpic(epic) {
  * @returns {object|null} the gap, or null when the initiative has work.
  */
 export function detectEmptyInitiative(initiative) {
-  if (initiative.counts.epics > 0) return null
+  if (initiative.isBacklog || initiative.counts.epics > 0) return null
   return gap({
     id: 'E1',
     title: 'initiative declares no epics',

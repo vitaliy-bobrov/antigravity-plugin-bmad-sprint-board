@@ -254,6 +254,9 @@ function detectedVersion(probe) {
 }
 
 // src/core/store.js
+function stringList(value) {
+  return Array.isArray(value) ? value.map(String) : [];
+}
 var LEAF_TYPES = /* @__PURE__ */ new Set(["story", "spike", "bug"]);
 function slugify(title) {
   return String(title).toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
@@ -266,8 +269,11 @@ function readEpicIndex(text) {
     id: row.id ?? null,
     slug: row.slug,
     title: row.title ?? "",
-    after: Array.isArray(row.after) ? row.after.map(String) : [],
-    covers: Array.isArray(row.covers) ? row.covers.map(String) : []
+    after: stringList(row.after),
+    covers: stringList(row.covers),
+    invariants: stringList(row.invariants),
+    okrs: stringList(row.okrs),
+    context: stringList(row.context)
   }));
 }
 function readInitiativeIndex(text) {
@@ -278,7 +284,11 @@ function readInitiativeIndex(text) {
     id: row.id ?? null,
     slug: row.slug,
     title: typeof row.title === "string" ? row.title : "",
-    after: Array.isArray(row.after) ? row.after.map(String) : []
+    after: stringList(row.after),
+    covers: stringList(row.covers),
+    invariants: stringList(row.invariants),
+    okrs: stringList(row.okrs),
+    context: stringList(row.context)
   }));
 }
 function readStoryIndex(text) {
@@ -290,11 +300,12 @@ function readStoryIndex(text) {
     type: typeof row.type === "string" ? row.type : "story",
     title: typeof row.title === "string" ? row.title : "",
     v6Key: typeof row.v6_key === "string" ? row.v6_key : null,
-    // Review patches a build wrote down and never ticked off. Counting them is
-    // the whole of B3: a ticked box is a patch that was applied.
     // what this ticket waits for, in `<epic id>.<entry id>` refs
-    after: Array.isArray(row.after) ? row.after.map(String) : [],
-    covers: Array.isArray(row.covers) ? row.covers.map(String) : [],
+    after: stringList(row.after),
+    covers: stringList(row.covers),
+    invariants: stringList(row.invariants),
+    okrs: stringList(row.okrs),
+    context: stringList(row.context),
     hitl: row.hitl === true,
     // a ticket the store still has to settle before it can be started
     refine: row.refine === true
@@ -336,7 +347,7 @@ function readPlan(text, path6) {
     ticket: idOf(data, "ticket"),
     status: stringOf(data, "status") ?? "",
     blockedReason: stringOf(data, "blocked_reason"),
-    baseline: stringOf(data, "baseline_commit"),
+    baseline: stringOf(data, "baseline_revision") ?? stringOf(data, "baseline_commit"),
     context: listOf(data, "context")
   };
 }
@@ -379,17 +390,51 @@ function parseDeferred(text) {
 }
 
 // src/core/requirements.js
-var BOLD = /^[-*][ \t]+\*\*([A-Za-z0-9][A-Za-z0-9-]*)[ \t]*[\u2014\u2013-][ \t]*(.+?):\*\*[ \t]*(.*)$/;
-var PLAIN = /^[-*][ \t]+(R\d+)\b[ \t]*(?:\(([^)]*)\))?[ \t]*:?[ \t]*(.*)$/;
-var REQUIREMENTS_SECTION = /^##[ \t]+Requirements[ \t]*$/;
+var BOLD = /^[-*+][ \t]+\*\*([A-Za-z0-9][A-Za-z0-9.-]*)[ \t]*[\u2014\u2013-][ \t]*(.+?):\*\*[ \t]*(.*)$/;
+var PLAIN = /^[-*+][ \t]+(R\d+)\b[ \t]*(?:\(([^)]*)\))?[ \t]*:?[ \t]*(.*)$/;
+var SPEC_SECTIONS = /* @__PURE__ */ new Set(["Requirements", "Capabilities", "Capabilities Matrix"]);
+var SECTION_HEADING = /^##[ \t]+(.+?)[ \t]*$/;
 var OTHER_SECTION = /^##[ \t]+/;
+var FENCE_OPEN = /^[ ]{0,3}(`{3,}|~{3,})/;
+var FENCE_CLOSE = /^[ ]{0,3}(`{3,}|~{3,})[ \t]*$/;
+var HTML_COMMENT = /<!--[\s\S]*?-->/g;
+var DECLARED_ID_RE = /^(?=[A-Z0-9.-]*[0-9])(?:[A-Z][A-Z0-9]{0,5}(?:-[A-Z0-9]+)+|R[0-9]+[A-Za-z]?|(?!E2E\b)E[0-9]+[A-Za-z]?)(?:\.[0-9]+)?(?![0-9A-Za-z_-]|\.[0-9A-Za-z])/;
+var DECL_SEP_RE = /^[`*]*[ \t]*(?:[:(\u2014\u2013]|--(?![A-Za-z0-9])|-[ \t])/;
+var SOURCE_PAREN_RE = /^[ \t]*\(([^)]*)\)[ \t]*(?:[:\u2014\u2013-][ \t]*)?(.*)$/;
+var REST_SEP_RE = /^[ \t]*(?:[:\u2014\u2013]|--(?![A-Za-z0-9])|-[ \t])[ \t]*(.*)$/;
+var PARKED_RE = /^[ \t]*(?:[-*+][ \t]+)?(?:\*\*[ \t]*)?(?:Parked|Dropped)(?:\*\*)?:[ \t]*(.+)$/i;
+function stripCommentsAndFences(text) {
+  const withoutComments = String(text).replace(/\r\n/g, "\n").replace(HTML_COMMENT, "");
+  const out = [];
+  let fenceChar = null;
+  let fenceLen = 0;
+  for (const line of withoutComments.split("\n")) {
+    if (fenceChar !== null) {
+      const close = FENCE_CLOSE.exec(line);
+      if (close && close[1][0] === fenceChar && close[1].length >= fenceLen) {
+        fenceChar = null;
+        fenceLen = 0;
+      }
+      continue;
+    }
+    const open = FENCE_OPEN.exec(line);
+    if (open) {
+      fenceChar = open[1][0];
+      fenceLen = open[1].length;
+      continue;
+    }
+    out.push(line);
+  }
+  return out;
+}
 function parseRequirements(text) {
   if (typeof text !== "string") return [];
   const found = [];
   let inside = false;
-  for (const line of String(text).split("\n")) {
-    if (REQUIREMENTS_SECTION.test(line)) {
-      inside = true;
+  for (const line of stripCommentsAndFences(text)) {
+    const heading = SECTION_HEADING.exec(line);
+    if (heading !== null) {
+      inside = SPEC_SECTIONS.has(heading[1].trim());
       continue;
     }
     if (!inside) continue;
@@ -397,19 +442,63 @@ function parseRequirements(text) {
       inside = false;
       continue;
     }
-    const text2 = line.trim();
-    const bold = BOLD.exec(text2);
+    const trimmed = line.trim();
+    const bold = BOLD.exec(trimmed);
     if (bold !== null) {
-      const [, id2, name, body2] = bold;
-      found.push({ id: id2, source: name.trim(), text: body2.trim() });
+      const [, id2, name, body] = bold;
+      found.push({ id: id2, source: name.trim(), text: body.trim() });
       continue;
     }
-    const plain = PLAIN.exec(text2);
-    if (plain === null) continue;
-    const [, id, source, body] = plain;
-    found.push({ id, source: (source ?? "").trim(), text: body.trim() });
+    const plain = PLAIN.exec(trimmed);
+    if (plain !== null) {
+      const [, id2, source, body] = plain;
+      found.push({ id: id2, source: (source ?? "").trim(), text: body.trim() });
+      continue;
+    }
+    const strippedBullet = trimmed.replace(/^(?:[-*+]|\d+[.)])[ \t]+/, "");
+    if (strippedBullet === trimmed) continue;
+    const unwrapped = strippedBullet.replace(/^[`*]+/, "");
+    const idMatch = DECLARED_ID_RE.exec(unwrapped);
+    if (idMatch === null) continue;
+    const id = idMatch[0];
+    const afterId = unwrapped.slice(id.length);
+    if (!DECL_SEP_RE.test(afterId)) continue;
+    const rest = afterId.replace(/^[`*]+/, "");
+    const paren = SOURCE_PAREN_RE.exec(rest);
+    if (paren !== null) {
+      found.push({ id, source: paren[1].trim(), text: paren[2].trim() });
+    } else {
+      const bodyMatch = REST_SEP_RE.exec(rest);
+      found.push({ id, source: "", text: (bodyMatch ? bodyMatch[1] : rest).trim() });
+    }
   }
   return found;
+}
+function parseParkedIds(text) {
+  if (typeof text !== "string") return [];
+  const parked = /* @__PURE__ */ new Set();
+  let insideNotes = false;
+  for (const line of stripCommentsAndFences(text)) {
+    const heading = SECTION_HEADING.exec(line);
+    if (heading !== null) {
+      insideNotes = heading[1].trim() === "Notes";
+      continue;
+    }
+    if (!insideNotes) continue;
+    const match = PARKED_RE.exec(line);
+    if (match === null) continue;
+    for (const rawTok of match[1].split(/[\s,;()\u2014\u2013:]+/)) {
+      const cleanTok = rawTok.replace(/^[`*]+|[`*.:]+$/g, "");
+      if (!cleanTok) continue;
+      if (cleanTok.toLowerCase() === "and" || cleanTok === "&") continue;
+      if (DECLARED_ID_RE.test(cleanTok)) {
+        parked.add(cleanTok);
+      } else {
+        break;
+      }
+    }
+  }
+  return [...parked];
 }
 function coverageOf(initiative) {
   const coverage = /* @__PURE__ */ new Map();
@@ -527,22 +616,35 @@ function readProgramTicket(text) {
   return { title: stringOf(data, "title"), status: stringOf(data, "status") };
 }
 function readEpicTicket(text) {
-  if (typeof text !== "string") return { title: null, status: null, parent: null };
+  if (typeof text !== "string") return { title: null, status: null, parent: null, after: [], covers: [] };
   const { data } = readFrontmatter(text);
   return {
     title: stringOf(data, "title"),
     status: stringOf(data, "status"),
-    parent: stringOf(data, "parent")
+    parent: stringOf(data, "parent"),
+    after: listOf(data, "after").map(String),
+    covers: listOf(data, "covers").map(String)
   };
 }
 function ticketStatus(plan, leaf) {
   const word = plan?.status ?? leaf?.status ?? "";
   return stateOf(word);
 }
-function buildInitiative({ slug, dir, ticket, deferred, ux, epics, unreadable = 0 }) {
+function buildInitiative({
+  slug,
+  dir,
+  ticket,
+  deferred,
+  ux,
+  epics,
+  unreadable = 0,
+  standaloneEpic = false,
+  isBacklog = false
+}) {
   const own = readInitiativeTicket(ticket);
   const ledger = parseDeferred(deferred);
   const requirements = [...parseRequirements(ticket)];
+  const parkedSet = new Set(parseParkedIds(ticket));
   const built = epics.map((epic) => {
     const header = readEpicTicket(epic.ticket);
     const entries = readStoryIndex(epic.storyIndex);
@@ -572,6 +674,9 @@ function buildInitiative({ slug, dir, ticket, deferred, ux, epics, unreadable = 
         v6Key: entry.v6Key,
         after: entry.after,
         covers: entry.covers,
+        invariants: entry.invariants ?? [],
+        okrs: entry.okrs ?? [],
+        context: entry.context ?? [],
         hitl: entry.hitl,
         assignee: leaf?.assignee ?? null,
         risk: leaf?.risk ?? null,
@@ -590,25 +695,43 @@ function buildInitiative({ slug, dir, ticket, deferred, ux, epics, unreadable = 
       ticket2.text = [ticket2.leaf?.path, ticket2.plan?.path].filter((path6) => path6 !== void 0 && path6 !== null).map((path6) => textByPath.get(path6) ?? "").join("\n");
     }
     for (const leaf of leaves) {
-      if (usedLeaves.has(leaf.path) || leaf.id === null) continue;
-      if (entries.some((entry) => entry.id === leaf.id)) continue;
-      const plan = plans.find((pl) => pl.ticket === leaf.id) ?? null;
+      if (usedLeaves.has(leaf.path)) continue;
+      const leafBase = leaf.path.slice(leaf.path.lastIndexOf("/") + 1).replace(/\.md$/, "");
+      const leafKey = leaf.id ?? (isBacklog ? leafBase : null);
+      if (leafKey === null) continue;
+      if (entries.some((entry) => entry.id === leafKey)) continue;
+      const plan = plans.find((pl) => pl.ticket === leafKey || isBacklog && pl.ticket === leafBase) ?? null;
       if (plan !== null) usedPlans.add(plan.path);
-      tickets.push({
-        id: leaf.id,
-        ref: `${epic.id ?? "?"}.${leaf.id}`,
+      const ticketObj = {
+        id: leafKey,
+        ref: isBacklog ? leafBase : `${epic.id ?? "?"}.${leafKey}`,
         type: leaf.type ?? "story",
         title: leaf.title ?? leaf.path,
         v6Key: null,
+        after: [],
+        covers: [],
+        invariants: [],
+        okrs: [],
+        context: plan?.context ?? [],
+        hitl: false,
+        assignee: leaf.assignee ?? null,
+        risk: leaf.risk ?? null,
+        estimate: leaf.estimate ?? null,
+        review: leaf.review ?? null,
+        blockedReason: plan?.blockedReason ?? leaf.blockedReason ?? null,
         word: plan?.status ?? leaf.status,
         status: ticketStatus(plan, leaf),
         plan,
         leaf,
         linkedBy: plan === null ? "none" : "ticket",
-        unlisted: true
-      });
+        unlisted: !isBacklog
+      };
+      ticketObj.text = [leaf.path, plan?.path].filter((p) => p !== void 0 && p !== null).map((p) => textByPath.get(p) ?? "").join("\n");
+      tickets.push(ticketObj);
     }
     const orphans = plans.filter((pl) => !usedPlans.has(pl.path));
+    const epicCovers = epic.covers?.length > 0 ? epic.covers : header.covers;
+    const epicAfter = header.after.length > 0 ? header.after : epic.after ?? [];
     return {
       id: epic.id,
       slug: epic.slug,
@@ -617,7 +740,11 @@ function buildInitiative({ slug, dir, ticket, deferred, ux, epics, unreadable = 
       // link, and the question U2 asks is which epic delivers a component anyway.
       corpus: [epic.ticket ?? "", ...(epic.files ?? []).map((file) => file.text)].join("\n"),
       folder: epic.folder,
-      covers: epic.covers ?? [],
+      after: epicAfter,
+      covers: epicCovers,
+      invariants: epic.invariants ?? [],
+      okrs: epic.okrs ?? [],
+      context: epic.context ?? [],
       title: header.title ?? epic.title ?? epic.slug,
       // A container's status is absent until its first ticket starts, which is a
       // statement about the work rather than a gap in the file: it has not
@@ -642,6 +769,7 @@ function buildInitiative({ slug, dir, ticket, deferred, ux, epics, unreadable = 
   }
   const seenRequirement = new Set(requirements.map((requirement) => requirement.id));
   for (const epic of epics) {
+    for (const id of parseParkedIds(epic.ticket ?? null)) parkedSet.add(id);
     for (const requirement of parseRequirements(epic.ticket ?? null)) {
       if (seenRequirement.has(requirement.id)) continue;
       seenRequirement.add(requirement.id);
@@ -652,10 +780,16 @@ function buildInitiative({ slug, dir, ticket, deferred, ux, epics, unreadable = 
     ...pattern,
     deliveredBy: pattern.deferred ? [] : built.filter((epic) => deliveredBy(pattern.name, [{ ref: epic.slug, text: epic.corpus }]).length > 0).map((epic) => epic.slug)
   }));
-  const corpus = [ticket ?? "", ...built.flatMap((epic) => [epic.rawTicket, ...epic.tickets.map((t) => t.text)])].join("\n");
+  const corpus = [
+    ticket ?? "",
+    ...epics.map((epic) => epic.ticket ?? ""),
+    ...built.flatMap((epic) => epic.tickets.map((t) => t.text ?? ""))
+  ].join("\n");
   return {
     slug,
     dir,
+    standaloneEpic,
+    isBacklog,
     ux: ux?.run === null || ux?.run === void 0 ? null : {
       run: ux.run,
       // The run is carried when the plan names the folder: the epics document
@@ -663,11 +797,12 @@ function buildInitiative({ slug, dir, ticket, deferred, ux, epics, unreadable = 
       claimed: corpus.includes(ux.run),
       components
     },
-    title: own.title ?? humanise(slug),
+    title: own.title ?? (isBacklog ? "Backlog" : humanise(slug)),
     status: containerState(own.status, built.map((epic) => epic.status)),
     rawStatus: own.status,
     epics: built,
     requirements,
+    parkedIds: [...parkedSet],
     deferred: ledger.sections,
     counts: {
       deferred: ledger.count,
@@ -699,11 +834,22 @@ function statusLanes(initiative) {
 }
 function nextStep(initiative) {
   const tickets = initiative.epics.flatMap((epic) => epic.tickets.map((ticket) => ({ ...ticket, epic })));
-  const settledRefs = new Set(tickets.filter((t) => SETTLED.has(t.status)).map((t) => t.ref));
+  const metRefs = new Set(
+    tickets.filter((t) => t.status === "done" || t.status === "review").map((t) => t.ref)
+  );
+  const doneEpicKeys = /* @__PURE__ */ new Set();
+  for (const epic of initiative.epics) {
+    if (epic.status !== "done") continue;
+    if (epic.slug) {
+      doneEpicKeys.add(epic.slug);
+      doneEpicKeys.add(epic.slug.replace(/^epic-/, ""));
+    }
+    if (epic.id !== null && epic.id !== void 0) doneEpicKeys.add(String(epic.id));
+  }
   const open = tickets.filter((t) => !SETTLED.has(t.status));
-  const running = open.find((t) => t.status === "in-progress" || t.status === "review");
+  const running = open.find((t) => t.status === "in-progress" && t.word !== "blocked" || t.status === "review");
   if (running !== void 0) return { kind: "continue", ticket: running };
-  const ready = open.find((t) => t.status !== "unknown" && t.after.every((dep) => settledRefs.has(dep)));
+  const ready = open.find((t) => t.status !== "unknown" && t.word !== "blocked" && (t.epic.after ?? []).every((dep) => doneEpicKeys.has(dep)) && (t.after ?? []).every((dep) => metRefs.has(dep)));
   if (ready !== void 0) return { kind: "start", ticket: ready };
   const unsliced = initiative.epics.find((epic) => epic.tickets.length === 0);
   if (unsliced !== void 0) return { kind: "slice", epic: unsliced };
@@ -737,8 +883,9 @@ function detectInitiative(initiative) {
   const gaps = [];
   const unverifiable = [];
   const where = initiative.slug;
+  const parked = new Set(initiative.parkedIds ?? []);
   const coverage = coverageOf(initiative);
-  const uncovered = (initiative.requirements ?? []).filter((requirement) => coverageState(coverage.get(requirement.id)) === "uncovered");
+  const uncovered = (initiative.requirements ?? []).filter((requirement) => !parked.has(requirement.id) && coverageState(coverage.get(requirement.id)) === "uncovered");
   if (uncovered.length > 0) {
     gaps.push(gap({
       id: "REQ",
@@ -841,7 +988,7 @@ function detectInitiative(initiative) {
       )
     }));
   }
-  const unlisted = initiative.epics.flatMap((epic) => epic.tickets.filter((ticket) => ticket.unlisted === true).map((ticket) => ({ epic, ticket })));
+  const unlisted = initiative.isBacklog ? [] : initiative.epics.flatMap((epic) => epic.tickets.filter((ticket) => ticket.unlisted === true).map((ticket) => ({ epic, ticket })));
   if (unlisted.length > 0) {
     gaps.push(gap({
       id: "L2",
@@ -935,7 +1082,7 @@ function detectUnslicedEpic(epic) {
   });
 }
 function detectEmptyInitiative(initiative) {
-  if (initiative.counts.epics > 0) return null;
+  if (initiative.isBacklog || initiative.counts.epics > 0) return null;
   return gap({
     id: "E1",
     title: "initiative declares no epics",
@@ -953,6 +1100,8 @@ function detectEmptyInitiative(initiative) {
 var READ_CONCURRENCY = 8;
 var INITIATIVE_PREFIX = "initiative-";
 var PROGRAM_PREFIX = "program-";
+var EPIC_PREFIX = "epic-";
+var BACKLOG_DIR = "backlog";
 async function mapLimit(items, limit, mapper) {
   const results = new Array(items.length);
   let next = 0;
@@ -1051,6 +1200,85 @@ async function readProgram(io, outputFolder, name, signal, unreadable) {
     initiatives: children
   };
 }
+async function readStandaloneEpic(io, outputFolder, name, signal, unreadable) {
+  const folder = join(outputFolder, name);
+  const slug = name.slice(EPIC_PREFIX.length);
+  const before = unreadable.length;
+  const [ticket, storyIndex, listing, folderListing, deferred] = await Promise.all([
+    tryRead(io, join(folder, `${name}.md`), signal),
+    tryRead(io, join(join(folder, "tickets"), "tickets.toml"), signal),
+    tryList(io, join(folder, "tickets"), signal),
+    tryList(io, folder, signal),
+    tryRead(io, join(folder, "deferred-work.md"), signal)
+  ]);
+  if (ticket === null) return null;
+  const uxRun = parseUxRun(folderListing);
+  const experience = uxRun === null ? null : await tryRead(io, join(join(folder, uxRun), "EXPERIENCE.md"), signal);
+  const names = listing.filter((entry) => entry.type === "file" && entry.name.endsWith(".md")).map((entry) => entry.name).sort();
+  const files = await mapLimit(names, READ_CONCURRENCY, async (fileName) => {
+    const filePath = join(join(folder, "tickets"), fileName);
+    const text = await tryRead(io, filePath, signal);
+    if (text === null) {
+      unreadable.push({ path: filePath, error: "listed but unreadable" });
+      return null;
+    }
+    return { path: filePath, text };
+  });
+  return buildInitiative({
+    slug: name,
+    dir: folder,
+    ticket: null,
+    deferred,
+    ux: { run: uxRun, experience },
+    epics: [{
+      id: 1,
+      slug: name,
+      title: humanise(slug),
+      folder,
+      ticket,
+      storyIndex,
+      files: files.filter(Boolean)
+    }],
+    unreadable: unreadable.length - before,
+    standaloneEpic: true
+  });
+}
+async function readBacklog(io, outputFolder, signal, unreadable) {
+  const dir = join(outputFolder, BACKLOG_DIR);
+  const before = unreadable.length;
+  const listing = await tryList(io, dir, signal);
+  const names = listing.filter((entry) => entry.type === "file" && entry.name.endsWith(".md")).map((entry) => entry.name).sort();
+  if (names.length === 0) return null;
+  const files = await mapLimit(names, READ_CONCURRENCY, async (fileName) => {
+    const filePath = join(dir, fileName);
+    const text = await tryRead(io, filePath, signal);
+    if (text === null) {
+      unreadable.push({ path: filePath, error: "listed but unreadable" });
+      return null;
+    }
+    return { path: filePath, text };
+  });
+  const loaded = files.filter(Boolean);
+  if (loaded.length === 0) return null;
+  return buildInitiative({
+    slug: BACKLOG_DIR,
+    dir,
+    ticket: null,
+    deferred: null,
+    ux: { run: null, experience: null },
+    epics: [{
+      id: "backlog",
+      slug: BACKLOG_DIR,
+      title: "Backlog",
+      folder: dir,
+      ticket: null,
+      storyIndex: null,
+      files: loaded
+    }],
+    unreadable: unreadable.length - before,
+    isBacklog: true
+  });
+}
 async function scanProject(io, signal) {
   const unreadable = [];
   const layers = await Promise.all(
@@ -1065,21 +1293,31 @@ async function scanProject(io, signal) {
   const listing = await tryList(io, config.outputFolder, signal);
   const names = listing.filter((entry) => entry.type === "directory" && entry.name.startsWith(INITIATIVE_PREFIX)).map((entry) => entry.name).sort();
   const programNames = listing.filter((entry) => entry.type === "directory" && entry.name.startsWith(PROGRAM_PREFIX)).map((entry) => entry.name).sort();
-  const [initiatives, programs] = await Promise.all([
+  const standaloneEpicNames = listing.filter((entry) => entry.type === "directory" && entry.name.startsWith(EPIC_PREFIX)).map((entry) => entry.name).sort();
+  const hasBacklogDir = listing.some((entry) => entry.type === "directory" && entry.name === BACKLOG_DIR);
+  const [initiatives, programs, standaloneEpics, backlog] = await Promise.all([
     mapLimit(names, READ_CONCURRENCY, (name) => readInitiative(io, config.outputFolder, name, signal, unreadable)),
-    mapLimit(programNames, READ_CONCURRENCY, (name) => readProgram(io, config.outputFolder, name, signal, unreadable))
+    mapLimit(programNames, READ_CONCURRENCY, (name) => readProgram(io, config.outputFolder, name, signal, unreadable)),
+    mapLimit(standaloneEpicNames, READ_CONCURRENCY, (name) => readStandaloneEpic(io, config.outputFolder, name, signal, unreadable)),
+    hasBacklogDir ? readBacklog(io, config.outputFolder, signal, unreadable) : Promise.resolve(null)
   ]);
   for (const { program, initiatives: children } of programs) {
     for (const child of children) child.program = program.slug;
   }
+  const allInitiatives = [
+    ...initiatives,
+    ...programs.flatMap((entry) => entry.initiatives),
+    ...standaloneEpics.filter(Boolean),
+    ...backlog ? [backlog] : []
+  ];
   return {
     version: detectedVersion({
       config,
       hasSprintStatus,
-      initiatives: initiatives.length
+      initiatives: allInitiatives.length
     }),
     config,
-    initiatives: [...initiatives, ...programs.flatMap((entry) => entry.initiatives)],
+    initiatives: allInitiatives,
     programs: programs.map((entry) => entry.program),
     unreadable
   };
@@ -1269,7 +1507,7 @@ function buildNextStepAction(initiative, step) {
       epicSlug: t.epic?.slug ?? null,
       status: t.status,
       filePath: fileHint || null,
-      prompt: `Start BMAD ticket ${t.ref} ("${t.title}") in initiative ${initiative.slug}` + (fileHint ? ` (${fileHint})` : "") + ". Its dependencies are settled; create or update the implementation plan and build it according to BMAD v7 workflow."
+      prompt: `Start BMAD ticket ${t.ref} ("${t.title}") in initiative ${initiative.slug}` + (fileHint ? ` (${fileHint})` : "") + ". Its dependencies are met; build it according to BMAD v7.3 workflow (`/bmad-agent-dev` writing a `*-result.md` receipt, or legacy `*-plan.md`)."
     };
   }
   if (step.kind === "slice" && step.epic) {
@@ -1349,9 +1587,13 @@ function serializeInitiative(initiative, rootDir = null) {
         blockedReason: t.blockedReason ?? null,
         after: t.after ?? [],
         covers: t.covers ?? [],
+        invariants: t.invariants ?? [],
+        okrs: t.okrs ?? [],
+        context: t.context ?? [],
+        baseline: t.plan?.baseline ?? null,
         unlisted: Boolean(t.unlisted),
         linkedBy: t.linkedBy,
-        untickedReviewPatches: t.plan?.untickedPatches ?? 0,
+        untickedReviewPatches: t.plan?.openPatches ?? 0,
         leafFile,
         planFile,
         primaryFile
@@ -1365,7 +1607,11 @@ function serializeInitiative(initiative, rootDir = null) {
       status: epic.status,
       rawStatus: epic.rawStatus,
       folder: epic.folder,
+      after: epic.after ?? [],
       covers: epic.covers ?? [],
+      invariants: epic.invariants ?? [],
+      okrs: epic.okrs ?? [],
+      context: epic.context ?? [],
       epicFile,
       indexFile,
       tickets,
@@ -1418,13 +1664,14 @@ function serializeInitiative(initiative, rootDir = null) {
     count: lane.tickets.length,
     ticketRefs: lane.tickets.map((t) => t.ref)
   }));
-  const initiativeFile = resolveFile(rootDir, `${initiative.dir}/initiative-${initiative.slug}.md`);
+  const initiativeFile = initiative.isBacklog ? resolveFile(rootDir, null) : initiative.standaloneEpic ? resolveFile(rootDir, `${initiative.dir}/${initiative.slug}.md`) : resolveFile(rootDir, `${initiative.dir}/initiative-${initiative.slug}.md`);
   const uxFile = initiative.ux?.run ? resolveFile(rootDir, `${initiative.dir}/${initiative.ux.run}/EXPERIENCE.md`) : null;
   return {
     slug: initiative.slug,
     title: initiative.title,
     program: initiative.program ?? null,
     dir: initiative.dir,
+    containerType: initiative.isBacklog ? "backlog" : initiative.standaloneEpic ? "epic" : "initiative",
     status: initiative.status,
     rawStatus: initiative.rawStatus,
     initiativeFile,
@@ -1798,7 +2045,7 @@ function extractHintsFromHook(payload) {
     for (const m of text.matchAll(/\b(epic-[a-z0-9][a-z0-9-]*)\b/gi)) {
       epics.add(m[1].toLowerCase());
     }
-    for (const m of text.matchAll(/\b((?:story|bug|spike)-[a-z0-9][a-z0-9-]*(?:-plan)?\.md)\b/gi)) {
+    for (const m of text.matchAll(/\b((?:story|bug|spike)-[a-z0-9][a-z0-9-]*(?:-plan|-result)?\.md)\b/gi)) {
       files.push(m[1].toLowerCase());
     }
   };

@@ -170,9 +170,13 @@ function formatTicketText(ticket, activeAgents = []) {
   if (ticket.hitl) lines.push('HITL: human action required (unsettled)')
   if (ticket.after.length > 0) lines.push(`After (dependencies): ${ticket.after.join(', ')}`)
   if (ticket.covers.length > 0) lines.push(`Covers requirements: ${ticket.covers.join(', ')}`)
+  if (ticket.invariants?.length > 0) lines.push(`Invariants: ${ticket.invariants.join(', ')}`)
+  if (ticket.okrs?.length > 0) lines.push(`OKRs: ${ticket.okrs.join(', ')}`)
+  if (ticket.context?.length > 0) lines.push(`Context: ${ticket.context.join(', ')}`)
+  if (ticket.baseline) lines.push(`Baseline revision: ${ticket.baseline}`)
   if (ticket.untickedReviewPatches > 0) lines.push(`Unticked [Review][Patch] items: ${ticket.untickedReviewPatches}`)
   if (ticket.leafFile?.path) lines.push(`Leaf file: ${ticket.leafFile.path}`)
-  if (ticket.planFile?.path) lines.push(`Plan file: ${ticket.planFile.path}`)
+  if (ticket.planFile?.path) lines.push(`Result/plan file: ${ticket.planFile.path}`)
   if (activeAgents.length > 0) {
     lines.push(`Active Antigravity agents: ${activeAgents.map((a) => `${a.name} (${a.status})`).join(', ')}`)
   }
@@ -189,7 +193,7 @@ export function createBmadServer(options = {}) {
 
   const server = new McpServer({
     name: 'bmad-sprint-board',
-    version: '1.1.7',
+    version: '1.2.0',
   })
 
   let cachedRoots = []

@@ -128,7 +128,7 @@ Ask for sprint status inside any conversation to get a compact interactive card 
 
 ## Compatibility Notes
 
-- **Supported BMAD versions:** BMAD **v7+** (`_bmad/config.toml` + `tickets.toml`). BMAD v6 projects are detected cleanly with an informational message.
+- **Supported BMAD versions:** BMAD **v7.0–v7.3+** (`_bmad/config.toml` + `tickets.toml`). Supports v7.3 `*-result.md` compact receipts (and legacy `*-plan.md` plans), `baseline_revision` (and legacy `baseline_commit`), EARS requirement IDs (`REQ-NN`, `E0X-REQ-xx`, `CAP-N`, `INIT-NN`, `FR-NN`, `R<n>`), `## Capabilities` / `## Capabilities Matrix`, `Parked:` / `Dropped:` exclusions under `## Notes`, `invariants` / `okrs` / `context` index fields, standalone top-level `epic-*` containers, brownfield `backlog/` folders, and `tickets.py` v7.3 `after` dependency rules (`done`/`review` meet ticket prerequisites, `dropped` still blocks, epic `after` waits for `done`). BMAD v6 projects are detected cleanly with an informational message.
 - **Supported surfaces:** **Antigravity App**, **Antigravity CLI**, and **Antigravity IDE** (runs as a cross-platform local `stdio` Node MCP server). Remote GitHub repositories can be inspected read-only directly from your local Antigravity App or CLI.
 
 ---

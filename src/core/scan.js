@@ -27,6 +27,12 @@ export const INITIATIVE_PREFIX = 'initiative-'
 /** The prefix every v7 program folder carries. */
 export const PROGRAM_PREFIX = 'program-'
 
+/** The prefix every v7 epic folder carries. */
+export const EPIC_PREFIX = 'epic-'
+
+/** The folder name BMAD v7.2/v7.3 uses for brownfield standalone leaves. */
+export const BACKLOG_DIR = 'backlog'
+
 /**
  * Run `mapper` over `items` with at most `limit` in flight, preserving order.
  *
@@ -231,7 +237,113 @@ async function readProgram(io, outputFolder, name, signal, unreadable) {
 }
 
 /**
- * Read every initiative in a v7 project.
+ * Read a standalone top-level `epic-<slug>/` container (supported in BMAD v7.2.1+
+ * sole-container fallback) as a single-epic initiative view.
+ */
+async function readStandaloneEpic(io, outputFolder, name, signal, unreadable) {
+  const folder = join(outputFolder, name)
+  const slug = name.slice(EPIC_PREFIX.length)
+  const before = unreadable.length
+
+  const [ticket, storyIndex, listing, folderListing, deferred] = await Promise.all([
+    tryRead(io, join(folder, `${name}.md`), signal),
+    tryRead(io, join(join(folder, 'tickets'), 'tickets.toml'), signal),
+    tryList(io, join(folder, 'tickets'), signal),
+    tryList(io, folder, signal),
+    tryRead(io, join(folder, 'deferred-work.md'), signal),
+  ])
+
+  // Match `tickets.py`: a container-named folder lacking `<name>.md` is ignored.
+  if (ticket === null) return null
+
+  const uxRun = parseUxRun(folderListing)
+  const experience = uxRun === null
+    ? null
+    : await tryRead(io, join(join(folder, uxRun), 'EXPERIENCE.md'), signal)
+
+  const names = listing
+    .filter((entry) => entry.type === 'file' && entry.name.endsWith('.md'))
+    .map((entry) => entry.name)
+    .sort()
+
+  const files = await mapLimit(names, READ_CONCURRENCY, async (fileName) => {
+    const filePath = join(join(folder, 'tickets'), fileName)
+    const text = await tryRead(io, filePath, signal)
+    if (text === null) {
+      unreadable.push({ path: filePath, error: 'listed but unreadable' })
+      return null
+    }
+    return { path: filePath, text }
+  })
+
+  return buildInitiative({
+    slug: name,
+    dir: folder,
+    ticket: null,
+    deferred,
+    ux: { run: uxRun, experience },
+    epics: [{
+      id: 1,
+      slug: name,
+      title: humanise(slug),
+      folder,
+      ticket,
+      storyIndex,
+      files: files.filter(Boolean),
+    }],
+    unreadable: unreadable.length - before,
+    standaloneEpic: true,
+  })
+}
+
+/**
+ * Read a brownfield `{output_folder}/backlog/` folder (BMAD v7.2/v7.3 standalone
+ * leaves and receipts/plans directly in `backlog/` without `tickets.toml`).
+ */
+async function readBacklog(io, outputFolder, signal, unreadable) {
+  const dir = join(outputFolder, BACKLOG_DIR)
+  const before = unreadable.length
+  const listing = await tryList(io, dir, signal)
+  const names = listing
+    .filter((entry) => entry.type === 'file' && entry.name.endsWith('.md'))
+    .map((entry) => entry.name)
+    .sort()
+  if (names.length === 0) return null
+
+  const files = await mapLimit(names, READ_CONCURRENCY, async (fileName) => {
+    const filePath = join(dir, fileName)
+    const text = await tryRead(io, filePath, signal)
+    if (text === null) {
+      unreadable.push({ path: filePath, error: 'listed but unreadable' })
+      return null
+    }
+    return { path: filePath, text }
+  })
+  const loaded = files.filter(Boolean)
+  if (loaded.length === 0) return null
+
+  return buildInitiative({
+    slug: BACKLOG_DIR,
+    dir,
+    ticket: null,
+    deferred: null,
+    ux: { run: null, experience: null },
+    epics: [{
+      id: 'backlog',
+      slug: BACKLOG_DIR,
+      title: 'Backlog',
+      folder: dir,
+      ticket: null,
+      storyIndex: null,
+      files: loaded,
+    }],
+    unreadable: unreadable.length - before,
+    isBacklog: true,
+  })
+}
+
+/**
+ * Read every initiative (and standalone epic / backlog) in a v7+ project.
  *
  * @param {object} io - `{read, list, stat}` bound to the session's workspace.
  * @param {AbortSignal|undefined} signal - cancellation.
@@ -270,26 +382,43 @@ export async function scanProject(io, signal) {
     .filter((entry) => entry.type === 'directory' && entry.name.startsWith(PROGRAM_PREFIX))
     .map((entry) => entry.name)
     .sort()
+  // BMAD v7.2.1+ also supports standalone top-level `epic-*` containers and
+  // v7.2/v7.3 brownfield `backlog/` folders holding single leaves.
+  const standaloneEpicNames = listing
+    .filter((entry) => entry.type === 'directory' && entry.name.startsWith(EPIC_PREFIX))
+    .map((entry) => entry.name)
+    .sort()
+  const hasBacklogDir = listing.some((entry) => entry.type === 'directory' && entry.name === BACKLOG_DIR)
 
-  const [initiatives, programs] = await Promise.all([
+  const [initiatives, programs, standaloneEpics, backlog] = await Promise.all([
     mapLimit(names, READ_CONCURRENCY, (name) =>
       readInitiative(io, config.outputFolder, name, signal, unreadable)),
     mapLimit(programNames, READ_CONCURRENCY, (name) =>
       readProgram(io, config.outputFolder, name, signal, unreadable)),
+    mapLimit(standaloneEpicNames, READ_CONCURRENCY, (name) =>
+      readStandaloneEpic(io, config.outputFolder, name, signal, unreadable)),
+    hasBacklogDir ? readBacklog(io, config.outputFolder, signal, unreadable) : Promise.resolve(null),
   ])
 
   for (const { program, initiatives: children } of programs) {
     for (const child of children) child.program = program.slug
   }
 
+  const allInitiatives = [
+    ...initiatives,
+    ...programs.flatMap((entry) => entry.initiatives),
+    ...standaloneEpics.filter(Boolean),
+    ...(backlog ? [backlog] : []),
+  ]
+
   return {
     version: detectedVersion({
       config,
       hasSprintStatus,
-      initiatives: initiatives.length,
+      initiatives: allInitiatives.length,
     }),
     config,
-    initiatives: [...initiatives, ...programs.flatMap((entry) => entry.initiatives)],
+    initiatives: allInitiatives,
     programs: programs.map((entry) => entry.program),
     unreadable,
   }

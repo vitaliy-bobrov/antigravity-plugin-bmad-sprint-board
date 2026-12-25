@@ -65,7 +65,7 @@ export function buildNextStepAction(initiative, step) {
       filePath: fileHint || null,
       prompt: `Start BMAD ticket ${t.ref} ("${t.title}") in initiative ${initiative.slug}`
         + (fileHint ? ` (${fileHint})` : '')
-        + '. Its dependencies are settled; create or update the implementation plan and build it according to BMAD v7 workflow.',
+        + '. Its dependencies are met; build it according to BMAD v7.3 workflow (`/bmad-agent-dev` writing a `*-result.md` receipt, or legacy `*-plan.md`).',
     }
   }
   if (step.kind === 'slice' && step.epic) {
@@ -95,7 +95,7 @@ function buildSerializedNextAction(init, kind, ticket, epic) {
       filePath: fileHint || null,
       prompt: `Continue BMAD ticket ${ticket.ref} ("${ticket.title}", currently ${ticket.status}) in initiative ${init.slug}`
         + (fileHint ? ` (${fileHint})` : '')
-        + '. Inspect the current plan/ticket, finish any remaining work or review patches, and update the ticket status accurately.',
+        + '. Inspect the current result/plan/ticket, finish any remaining work or review patches, and update the ticket status accurately.',
     }
   }
   if (kind === 'start' && ticket) {
@@ -109,7 +109,7 @@ function buildSerializedNextAction(init, kind, ticket, epic) {
       filePath: fileHint || null,
       prompt: `Start BMAD ticket ${ticket.ref} ("${ticket.title}") in initiative ${init.slug}`
         + (fileHint ? ` (${fileHint})` : '')
-        + '. Its dependencies are settled; create or update the implementation plan and build it according to BMAD v7 workflow.',
+        + '. Its dependencies are met; build it according to BMAD v7.3 workflow (`/bmad-agent-dev` writing a `*-result.md` receipt, or legacy `*-plan.md`).',
     }
   }
   if (kind === 'slice' && epic) {
@@ -145,21 +145,37 @@ export function computeNextStepLiveContext(init, activeByTicket = {}, { excludeA
   const epics = init.epics ?? []
   const allTickets = epics.flatMap((epic) =>
     (epic.tickets ?? []).map((ticket) => ({ ticket, epic })))
-  const settledRefs = new Set(
+  // Match BMAD v7.3 `tickets.py`: `done` or `review` (`in-review`/`built`) meets
+  // a ticket `after`, `dropped` still blocks, and an epic's own `after` waits
+  // for that epic to be `done`.
+  const metRefs = new Set(
     allTickets
-      .filter(({ ticket }) => ticket.settled || SETTLED.has(ticket.status))
+      .filter(({ ticket }) => ticket.status === 'done' || ticket.status === 'review')
       .map(({ ticket }) => ticket.ref),
   )
+  const doneEpicKeys = new Set()
+  for (const epic of epics) {
+    if (epic.status !== 'done') continue
+    if (epic.slug) {
+      doneEpicKeys.add(epic.slug)
+      doneEpicKeys.add(epic.slug.replace(/^epic-/, ''))
+    }
+    if (epic.id !== null && epic.id !== undefined) doneEpicKeys.add(String(epic.id))
+  }
   const activeFor = (ref) => (ref && Array.isArray(activeByTicket?.[ref]) ? activeByTicket[ref] : [])
 
   const findUncontested = () => {
     const openUncontested = allTickets.filter(({ ticket }) =>
       !(ticket.settled || SETTLED.has(ticket.status)) && activeFor(ticket.ref).length === 0)
-    const running = openUncontested.find(({ ticket }) => ticket.status === 'in-progress' || ticket.status === 'review')
+    const running = openUncontested.find(({ ticket }) =>
+      (ticket.status === 'in-progress' && ticket.word !== 'blocked') || ticket.status === 'review')
     if (running) return buildSerializedNextAction(init, 'continue', running.ticket, running.epic)
 
-    const ready = openUncontested.find(({ ticket }) =>
-      ticket.status !== 'unknown' && (ticket.after ?? []).every((dep) => settledRefs.has(dep)))
+    const ready = openUncontested.find(({ ticket, epic }) =>
+      ticket.status !== 'unknown'
+      && ticket.word !== 'blocked'
+      && (epic.after ?? []).every((dep) => doneEpicKeys.has(dep))
+      && (ticket.after ?? []).every((dep) => metRefs.has(dep)))
     if (ready) return buildSerializedNextAction(init, 'start', ready.ticket, ready.epic)
 
     const unsliced = epics.find((epic) => (epic.tickets?.length ?? 0) === 0)
@@ -292,9 +308,13 @@ export function serializeInitiative(initiative, rootDir = null) {
         blockedReason: t.blockedReason ?? null,
         after: t.after ?? [],
         covers: t.covers ?? [],
+        invariants: t.invariants ?? [],
+        okrs: t.okrs ?? [],
+        context: t.context ?? [],
+        baseline: t.plan?.baseline ?? null,
         unlisted: Boolean(t.unlisted),
         linkedBy: t.linkedBy,
-        untickedReviewPatches: t.plan?.untickedPatches ?? 0,
+        untickedReviewPatches: t.plan?.openPatches ?? 0,
         leafFile,
         planFile,
         primaryFile,
@@ -308,7 +328,11 @@ export function serializeInitiative(initiative, rootDir = null) {
       status: epic.status,
       rawStatus: epic.rawStatus,
       folder: epic.folder,
+      after: epic.after ?? [],
       covers: epic.covers ?? [],
+      invariants: epic.invariants ?? [],
+      okrs: epic.okrs ?? [],
+      context: epic.context ?? [],
       epicFile,
       indexFile,
       tickets,
@@ -366,7 +390,11 @@ export function serializeInitiative(initiative, rootDir = null) {
     ticketRefs: lane.tickets.map((t) => t.ref),
   }))
 
-  const initiativeFile = resolveFile(rootDir, `${initiative.dir}/initiative-${initiative.slug}.md`)
+  const initiativeFile = initiative.isBacklog
+    ? resolveFile(rootDir, null)
+    : initiative.standaloneEpic
+      ? resolveFile(rootDir, `${initiative.dir}/${initiative.slug}.md`)
+      : resolveFile(rootDir, `${initiative.dir}/initiative-${initiative.slug}.md`)
   const uxFile = initiative.ux?.run
     ? resolveFile(rootDir, `${initiative.dir}/${initiative.ux.run}/EXPERIENCE.md`)
     : null
@@ -376,6 +404,7 @@ export function serializeInitiative(initiative, rootDir = null) {
     title: initiative.title,
     program: initiative.program ?? null,
     dir: initiative.dir,
+    containerType: initiative.isBacklog ? 'backlog' : (initiative.standaloneEpic ? 'epic' : 'initiative'),
     status: initiative.status,
     rawStatus: initiative.rawStatus,
     initiativeFile,

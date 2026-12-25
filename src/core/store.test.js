@@ -160,3 +160,46 @@ test('readPlan reports a missing ticket as null, which is what makes it unlinked
   const p = readPlan('---\ntitle: x\nstatus: done\n---\n', 'x/story-x-plan.md')
   assert.equal(p.ticket, null)
 })
+
+test('BMAD v7.3: readPlan prefers baseline_revision and falls back to baseline_commit', () => {
+  const v73 = readPlan('---\nticket: 1\nstatus: built\nbaseline_revision: "abc1234"\n---\n', 'x/story-a-result.md')
+  assert.equal(v73.baseline, 'abc1234')
+  const both = readPlan('---\nticket: 1\nbaseline_revision: "newsha"\nbaseline_commit: "oldsha"\n---\n', 'x/story-a-result.md')
+  assert.equal(both.baseline, 'newsha')
+})
+
+test('BMAD v7.3: linkPlans matches unlinked *-result.md files by stem', () => {
+  const entries = readStoryIndex(STORY_INDEX)
+  const plans = [plan('x/story-build-the-header-navigation-result.md', null)]
+  const { links, unlinked } = linkPlans(entries, plans)
+  assert.equal(links.get('1').path, 'x/story-build-the-header-navigation-result.md')
+  assert.equal(unlinked.length, 1)
+})
+
+test('BMAD v7.3: readStoryIndex and readEpicIndex parse invariants, okrs, and context', () => {
+  const entries = readStoryIndex(`[[entry]]
+id = "1"
+type = "story"
+title = "Emit receipt"
+covers = ["REQ-01"]
+invariants = ["INV-1"]
+okrs = ["OKR-1"]
+context = ["docs/spec.md"]
+`)
+  assert.deepEqual(entries[0].invariants, ['INV-1'])
+  assert.deepEqual(entries[0].okrs, ['OKR-1'])
+  assert.deepEqual(entries[0].context, ['docs/spec.md'])
+
+  const epics = readEpicIndex(`[[epic]]
+id = 1
+slug = "epic-sync"
+title = "Sync"
+covers = ["CAP-1"]
+invariants = ["INV-2"]
+okrs = ["OKR-2"]
+context = ["docs/arch.md"]
+`)
+  assert.deepEqual(epics[0].invariants, ['INV-2'])
+  assert.deepEqual(epics[0].okrs, ['OKR-2'])
+  assert.deepEqual(epics[0].context, ['docs/arch.md'])
+})

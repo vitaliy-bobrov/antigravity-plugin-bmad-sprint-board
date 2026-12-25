@@ -123,8 +123,8 @@ export function extractHintsFromHook(payload) {
     for (const m of text.matchAll(/\b(epic-[a-z0-9][a-z0-9-]*)\b/gi)) {
       epics.add(m[1].toLowerCase())
     }
-    // BMAD file stems like story-foo-bar.md or story-foo-bar-plan.md
-    for (const m of text.matchAll(/\b((?:story|bug|spike)-[a-z0-9][a-z0-9-]*(?:-plan)?\.md)\b/gi)) {
+    // BMAD file stems like story-foo-bar.md, story-foo-bar-plan.md, or story-foo-bar-result.md
+    for (const m of text.matchAll(/\b((?:story|bug|spike)-[a-z0-9][a-z0-9-]*(?:-plan|-result)?\.md)\b/gi)) {
       files.push(m[1].toLowerCase())
     }
   }

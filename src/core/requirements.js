@@ -18,27 +18,59 @@
  */
 
 /**
- * A requirement bullet, in either shape the store writes.
+ * A requirement bullet, in any shape the v7.0–v7.3 store writes:
  *
- * An initiative still writes `- R1 (source): text`. An epic -- where stable v7
- * puts requirements, so each one can be refined with the epic -- writes
- * `- **E01-REQ-01 -- Title:** text` instead. The id, the optional name, and the
- * sentence are the three things both carry.
+ * - Bold epic requirement: `- **E01-REQ-01 — Title:** sentence`
+ * - Plain legacy `R<n>`: `- R1 (source): sentence`
+ * - Verbatim EARS/capability ID (v7.2/v7.3): `- REQ-01 (OKR-1): sentence`,
+ *   `- E01-REQ-01 (OKR-1): ...`, `- CAP-1: ...`, `- INIT-01: ...`, `- FR-01: ...`
  */
-const BOLD = /^[-*][ \t]+\*\*([A-Za-z0-9][A-Za-z0-9-]*)[ \t]*[\u2014\u2013-][ \t]*(.+?):\*\*[ \t]*(.*)$/
-const PLAIN = /^[-*][ \t]+(R\d+)\b[ \t]*(?:\(([^)]*)\))?[ \t]*:?[ \t]*(.*)$/
-/** The section that holds them. */
-const REQUIREMENTS_SECTION = /^##[ \t]+Requirements[ \t]*$/
-/** Any other heading ends it. */
+const BOLD = /^[-*+][ \t]+\*\*([A-Za-z0-9][A-Za-z0-9.-]*)[ \t]*[\u2014\u2013-][ \t]*(.+?):\*\*[ \t]*(.*)$/
+const PLAIN = /^[-*+][ \t]+(R\d+)\b[ \t]*(?:\(([^)]*)\))?[ \t]*:?[ \t]*(.*)$/
+const SPEC_SECTIONS = new Set(['Requirements', 'Capabilities', 'Capabilities Matrix'])
+const SECTION_HEADING = /^##[ \t]+(.+?)[ \t]*$/
 const OTHER_SECTION = /^##[ \t]+/
+const FENCE_OPEN = /^[ ]{0,3}(`{3,}|~{3,})/
+const FENCE_CLOSE = /^[ ]{0,3}(`{3,}|~{3,})[ \t]*$/
+const HTML_COMMENT = /<!--[\s\S]*?-->/g
+const DECLARED_ID_RE = /^(?=[A-Z0-9.-]*[0-9])(?:[A-Z][A-Z0-9]{0,5}(?:-[A-Z0-9]+)+|R[0-9]+[A-Za-z]?|(?!E2E\b)E[0-9]+[A-Za-z]?)(?:\.[0-9]+)?(?![0-9A-Za-z_-]|\.[0-9A-Za-z])/
+const DECL_SEP_RE = /^[`*]*[ \t]*(?:[:(\u2014\u2013]|--(?![A-Za-z0-9])|-[ \t])/
+const SOURCE_PAREN_RE = /^[ \t]*\(([^)]*)\)[ \t]*(?:[:\u2014\u2013-][ \t]*)?(.*)$/
+const REST_SEP_RE = /^[ \t]*(?:[:\u2014\u2013]|--(?![A-Za-z0-9])|-[ \t])[ \t]*(.*)$/
+const PARKED_RE = /^[ \t]*(?:[-*+][ \t]+)?(?:\*\*[ \t]*)?(?:Parked|Dropped)(?:\*\*)?:[ \t]*(.+)$/i
+
+function stripCommentsAndFences(text) {
+  const withoutComments = String(text).replace(/\r\n/g, '\n').replace(HTML_COMMENT, '')
+  const out = []
+  let fenceChar = null
+  let fenceLen = 0
+  for (const line of withoutComments.split('\n')) {
+    if (fenceChar !== null) {
+      const close = FENCE_CLOSE.exec(line)
+      if (close && close[1][0] === fenceChar && close[1].length >= fenceLen) {
+        fenceChar = null
+        fenceLen = 0
+      }
+      continue
+    }
+    const open = FENCE_OPEN.exec(line)
+    if (open) {
+      fenceChar = open[1][0]
+      fenceLen = open[1].length
+      continue
+    }
+    out.push(line)
+  }
+  return out
+}
 
 /**
- * Read the requirements an initiative declares.
+ * Read the requirements and capabilities a container declares.
  *
- * Only the `## Requirements` section is read: a bare `- R1` elsewhere in the file
- * is a reference to a requirement, not a declaration of one.
+ * Reads `## Requirements`, `## Capabilities`, and `## Capabilities Matrix`
+ * sections, ignoring HTML comments and fenced code blocks.
  *
- * @param {string|null} text - the initiative ticket's contents.
+ * @param {string|null} text - the initiative or epic markdown contents.
  * @returns {Array<{id: string, source: string, text: string}>} the requirements, in file order.
  */
 export function parseRequirements(text) {
@@ -46,9 +78,10 @@ export function parseRequirements(text) {
 
   const found = []
   let inside = false
-  for (const line of String(text).split('\n')) {
-    if (REQUIREMENTS_SECTION.test(line)) {
-      inside = true
+  for (const line of stripCommentsAndFences(text)) {
+    const heading = SECTION_HEADING.exec(line)
+    if (heading !== null) {
+      inside = SPEC_SECTIONS.has(heading[1].trim())
       continue
     }
     if (!inside) continue
@@ -56,19 +89,72 @@ export function parseRequirements(text) {
       inside = false
       continue
     }
-    const text = line.trim()
-    const bold = BOLD.exec(text)
+    const trimmed = line.trim()
+    const bold = BOLD.exec(trimmed)
     if (bold !== null) {
       const [, id, name, body] = bold
       found.push({ id, source: name.trim(), text: body.trim() })
       continue
     }
-    const plain = PLAIN.exec(text)
-    if (plain === null) continue
-    const [, id, source, body] = plain
-    found.push({ id, source: (source ?? '').trim(), text: body.trim() })
+    const plain = PLAIN.exec(trimmed)
+    if (plain !== null) {
+      const [, id, source, body] = plain
+      found.push({ id, source: (source ?? '').trim(), text: body.trim() })
+      continue
+    }
+    const strippedBullet = trimmed.replace(/^(?:[-*+]|\d+[.)])[ \t]+/, '')
+    if (strippedBullet === trimmed) continue
+    const unwrapped = strippedBullet.replace(/^[`*]+/, '')
+    const idMatch = DECLARED_ID_RE.exec(unwrapped)
+    if (idMatch === null) continue
+    const id = idMatch[0]
+    const afterId = unwrapped.slice(id.length)
+    if (!DECL_SEP_RE.test(afterId)) continue
+    const rest = afterId.replace(/^[`*]+/, '')
+    const paren = SOURCE_PAREN_RE.exec(rest)
+    if (paren !== null) {
+      found.push({ id, source: paren[1].trim(), text: paren[2].trim() })
+    } else {
+      const bodyMatch = REST_SEP_RE.exec(rest)
+      found.push({ id, source: '', text: (bodyMatch ? bodyMatch[1] : rest).trim() })
+    }
   }
   return found
+}
+
+/**
+ * Read requirement/capability/OKR IDs marked `Parked:` or `Dropped:` under `## Notes`.
+ *
+ * Mirrors `_parked_ids` in BMAD v7.3 `tickets.py`.
+ *
+ * @param {string|null} text - the initiative or epic markdown contents.
+ * @returns {string[]} unique parked IDs.
+ */
+export function parseParkedIds(text) {
+  if (typeof text !== 'string') return []
+  const parked = new Set()
+  let insideNotes = false
+  for (const line of stripCommentsAndFences(text)) {
+    const heading = SECTION_HEADING.exec(line)
+    if (heading !== null) {
+      insideNotes = heading[1].trim() === 'Notes'
+      continue
+    }
+    if (!insideNotes) continue
+    const match = PARKED_RE.exec(line)
+    if (match === null) continue
+    for (const rawTok of match[1].split(/[\s,;()\u2014\u2013:]+/)) {
+      const cleanTok = rawTok.replace(/^[`*]+|[`*.:]+$/g, '')
+      if (!cleanTok) continue
+      if (cleanTok.toLowerCase() === 'and' || cleanTok === '&') continue
+      if (DECLARED_ID_RE.test(cleanTok)) {
+        parked.add(cleanTok)
+      } else {
+        break
+      }
+    }
+  }
+  return [...parked]
 }
 
 /**

@@ -11,9 +11,9 @@
  * @module dsh-plugin-bmad-sprint-board/model
  */
 
-import { readFrontmatter, stringOf } from './frontmatter.js'
+import { listOf, readFrontmatter, stringOf } from './frontmatter.js'
 import { parseDeferred } from './deferred.js'
-import { parseRequirements } from './requirements.js'
+import { parseParkedIds, parseRequirements } from './requirements.js'
 import { deliveredBy, parseComponentPatterns } from './ux.js'
 import { classify, readLeaf, readPlan, readStoryIndex, slugify } from './store.js'
 
@@ -152,12 +152,14 @@ export function readProgramTicket(text) {
  * @returns {{title: string|null, status: string|null, parent: string|null}} what the file declares.
  */
 export function readEpicTicket(text) {
-  if (typeof text !== 'string') return { title: null, status: null, parent: null }
+  if (typeof text !== 'string') return { title: null, status: null, parent: null, after: [], covers: [] }
   const { data } = readFrontmatter(text)
   return {
     title: stringOf(data, 'title'),
     status: stringOf(data, 'status'),
     parent: stringOf(data, 'parent'),
+    after: listOf(data, 'after').map(String),
+    covers: listOf(data, 'covers').map(String),
   }
 }
 
@@ -188,13 +190,24 @@ export function ticketStatus(plan, leaf) {
  * @param {number} input.unreadable - how many files could not be read.
  * @returns {object} the initiative model.
  */
-export function buildInitiative({ slug, dir, ticket, deferred, ux, epics, unreadable = 0 }) {
+export function buildInitiative({
+  slug,
+  dir,
+  ticket,
+  deferred,
+  ux,
+  epics,
+  unreadable = 0,
+  standaloneEpic = false,
+  isBacklog = false,
+}) {
   const own = readInitiativeTicket(ticket)
   const ledger = parseDeferred(deferred)
   // Stable v7 writes an initiative's requirements in its epics, each refined
   // with its own; older initiatives still declare them at the top. Both are
   // read, and an epic's own bullets are what its tickets' `covers` name.
   const requirements = [...parseRequirements(ticket)]
+  const parkedSet = new Set(parseParkedIds(ticket))
   const built = epics.map((epic) => {
     const header = readEpicTicket(epic.ticket)
     const entries = readStoryIndex(epic.storyIndex)
@@ -232,6 +245,9 @@ export function buildInitiative({ slug, dir, ticket, deferred, ux, epics, unread
         v6Key: entry.v6Key,
         after: entry.after,
         covers: entry.covers,
+        invariants: entry.invariants ?? [],
+        okrs: entry.okrs ?? [],
+        context: entry.context ?? [],
         hitl: entry.hitl,
         assignee: leaf?.assignee ?? null,
         risk: leaf?.risk ?? null,
@@ -257,27 +273,50 @@ export function buildInitiative({ slug, dir, ticket, deferred, ux, epics, unread
     }
 
     // A leaf the index does not list is still a ticket the store knows about.
+    // For brownfield `backlog/` folders (no `tickets.toml`), leaves are matched
+    // by their file stem as well as their `id`.
     for (const leaf of leaves) {
-      if (usedLeaves.has(leaf.path) || leaf.id === null) continue
-      if (entries.some((entry) => entry.id === leaf.id)) continue
-      const plan = plans.find((pl) => pl.ticket === leaf.id) ?? null
+      if (usedLeaves.has(leaf.path)) continue
+      const leafBase = leaf.path.slice(leaf.path.lastIndexOf('/') + 1).replace(/\.md$/, '')
+      const leafKey = leaf.id ?? (isBacklog ? leafBase : null)
+      if (leafKey === null) continue
+      if (entries.some((entry) => entry.id === leafKey)) continue
+      const plan = plans.find((pl) => pl.ticket === leafKey || (isBacklog && pl.ticket === leafBase)) ?? null
       if (plan !== null) usedPlans.add(plan.path)
-      tickets.push({
-        id: leaf.id,
-        ref: `${epic.id ?? '?'}.${leaf.id}`,
+      const ticketObj = {
+        id: leafKey,
+        ref: isBacklog ? leafBase : `${epic.id ?? '?'}.${leafKey}`,
         type: leaf.type ?? 'story',
         title: leaf.title ?? leaf.path,
         v6Key: null,
+        after: [],
+        covers: [],
+        invariants: [],
+        okrs: [],
+        context: plan?.context ?? [],
+        hitl: false,
+        assignee: leaf.assignee ?? null,
+        risk: leaf.risk ?? null,
+        estimate: leaf.estimate ?? null,
+        review: leaf.review ?? null,
+        blockedReason: plan?.blockedReason ?? leaf.blockedReason ?? null,
         word: plan?.status ?? leaf.status,
         status: ticketStatus(plan, leaf),
         plan,
         leaf,
         linkedBy: plan === null ? 'none' : 'ticket',
-        unlisted: true,
-      })
+        unlisted: !isBacklog,
+      }
+      ticketObj.text = [leaf.path, plan?.path]
+        .filter((p) => p !== undefined && p !== null)
+        .map((p) => textByPath.get(p) ?? '')
+        .join('\n')
+      tickets.push(ticketObj)
     }
 
     const orphans = plans.filter((pl) => !usedPlans.has(pl.path))
+    const epicCovers = epic.covers?.length > 0 ? epic.covers : header.covers
+    const epicAfter = header.after.length > 0 ? header.after : (epic.after ?? [])
 
     return {
       id: epic.id,
@@ -287,7 +326,11 @@ export function buildInitiative({ slug, dir, ticket, deferred, ux, epics, unread
       // link, and the question U2 asks is which epic delivers a component anyway.
       corpus: [epic.ticket ?? '', ...(epic.files ?? []).map((file) => file.text)].join('\n'),
       folder: epic.folder,
-      covers: epic.covers ?? [],
+      after: epicAfter,
+      covers: epicCovers,
+      invariants: epic.invariants ?? [],
+      okrs: epic.okrs ?? [],
+      context: epic.context ?? [],
       title: header.title ?? epic.title ?? epic.slug,
       // A container's status is absent until its first ticket starts, which is a
       // statement about the work rather than a gap in the file: it has not
@@ -316,6 +359,7 @@ export function buildInitiative({ slug, dir, ticket, deferred, ux, epics, unread
   // globally unique, and the same one declared twice is one requirement.
   const seenRequirement = new Set(requirements.map((requirement) => requirement.id))
   for (const epic of epics) {
+    for (const id of parseParkedIds(epic.ticket ?? null)) parkedSet.add(id)
     for (const requirement of parseRequirements(epic.ticket ?? null)) {
       if (seenRequirement.has(requirement.id)) continue
       seenRequirement.add(requirement.id)
@@ -330,11 +374,17 @@ export function buildInitiative({ slug, dir, ticket, deferred, ux, epics, unread
       : built.filter((epic) => deliveredBy(pattern.name, [{ ref: epic.slug, text: epic.corpus }]).length > 0)
         .map((epic) => epic.slug),
   }))
-  const corpus = [ticket ?? '', ...built.flatMap((epic) => [epic.rawTicket, ...epic.tickets.map((t) => t.text)])].join('\n')
+  const corpus = [
+    ticket ?? '',
+    ...epics.map((epic) => epic.ticket ?? ''),
+    ...built.flatMap((epic) => epic.tickets.map((t) => t.text ?? '')),
+  ].join('\n')
 
   return {
     slug,
     dir,
+    standaloneEpic,
+    isBacklog,
     ux: ux?.run === null || ux?.run === undefined
       ? null
       : {
@@ -344,11 +394,12 @@ export function buildInitiative({ slug, dir, ticket, deferred, ux, epics, unread
           claimed: corpus.includes(ux.run),
           components,
         },
-    title: own.title ?? humanise(slug),
+    title: own.title ?? (isBacklog ? 'Backlog' : humanise(slug)),
     status: containerState(own.status, built.map((epic) => epic.status)),
     rawStatus: own.status,
     epics: built,
     requirements,
+    parkedIds: [...parkedSet],
     deferred: ledger.sections,
     counts: {
       deferred: ledger.count,
@@ -398,10 +449,10 @@ export function statusLanes(initiative) {
  * What can happen next, following the order `tickets.py next` classifies by.
  *
  * One answer, because a board that offers three has not answered. The order is
- * the store's own: finish what is open, then start what is ready -- a ticket
- * whose `after` are all done -- then, when nothing is ready, the reason is
- * usually that the work has not been written yet, which is a container with no
- * tickets under it.
+ * the store's own (BMAD v7.3 `tickets.py`): finish what is open (non-blocked
+ * `in-progress`/`review`), then start what is ready -- a ticket whose `after`
+ * prerequisites are `done` or in `review` (`dropped` still blocks) and whose
+ * epic's own `after` prerequisites are `done` -- then name an unsliced epic.
  *
  * A ticket carrying a status word the store does not define is never offered: it
  * has to be settled before it can be worked.
@@ -412,14 +463,28 @@ export function statusLanes(initiative) {
 export function nextStep(initiative) {
   const tickets = initiative.epics.flatMap((epic) =>
     epic.tickets.map((ticket) => ({ ...ticket, epic })))
-  const settledRefs = new Set(tickets.filter((t) => SETTLED.has(t.status)).map((t) => t.ref))
+  const metRefs = new Set(
+    tickets.filter((t) => t.status === 'done' || t.status === 'review').map((t) => t.ref),
+  )
+  const doneEpicKeys = new Set()
+  for (const epic of initiative.epics) {
+    if (epic.status !== 'done') continue
+    if (epic.slug) {
+      doneEpicKeys.add(epic.slug)
+      doneEpicKeys.add(epic.slug.replace(/^epic-/, ''))
+    }
+    if (epic.id !== null && epic.id !== undefined) doneEpicKeys.add(String(epic.id))
+  }
   const open = tickets.filter((t) => !SETTLED.has(t.status))
 
-  const running = open.find((t) => t.status === 'in-progress' || t.status === 'review')
+  const running = open.find((t) =>
+    (t.status === 'in-progress' && t.word !== 'blocked') || t.status === 'review')
   if (running !== undefined) return { kind: 'continue', ticket: running }
 
   const ready = open.find((t) => t.status !== 'unknown'
-    && t.after.every((dep) => settledRefs.has(dep)))
+    && t.word !== 'blocked'
+    && (t.epic.after ?? []).every((dep) => doneEpicKeys.has(dep))
+    && (t.after ?? []).every((dep) => metRefs.has(dep)))
   if (ready !== undefined) return { kind: 'start', ticket: ready }
 
   const unsliced = initiative.epics.find((epic) => epic.tickets.length === 0)

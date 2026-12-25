@@ -5,7 +5,7 @@ import assert from 'node:assert/strict'
 import { existsSync, readFileSync } from 'node:fs'
 import { test } from 'node:test'
 
-import { coverageOf, coverageState, parseRequirements } from './requirements.js'
+import { coverageOf, coverageState, parseParkedIds, parseRequirements } from './requirements.js'
 
 const REAL = '/root/drunk-beaver-storefront/_bmad-output/initiative-vip-reservations/initiative-vip-reservations.md'
 const hasReal = existsSync(REAL)
@@ -90,4 +90,43 @@ test('an epic requirement and an initiative requirement are read by the same fun
   assert.equal(epic.length, 1)
   assert.equal(initiative.length, 1)
   assert.notEqual(epic[0].id, initiative[0].id)
+})
+
+test('BMAD v7.3: reads plain EARS IDs, Capabilities sections, and skips comments/fences', () => {
+  const reqs = parseRequirements(`## Capabilities
+
+- INIT-01: Core sync
+- CAP-1 (OKR-1): Sync engine
+
+## Requirements
+
+<!-- - REQ-99: commented out example -->
+\`\`\`markdown
+- REQ-98: fenced example
+\`\`\`
+- REQ-01 (OKR-1): WHEN sync finishes, telemetry shall emit sync_ms.
+- E01-REQ-02: The parser shall keep existing records intact.
+- \`FR-03\` — Legacy plain functional requirement.
+
+## Capabilities Matrix
+
+- CAP-2: Secondary capability
+`)
+  assert.deepEqual(reqs.map((r) => r.id), ['INIT-01', 'CAP-1', 'REQ-01', 'E01-REQ-02', 'FR-03', 'CAP-2'])
+  assert.equal(reqs[1].source, 'OKR-1')
+  assert.equal(reqs[2].source, 'OKR-1')
+  assert.match(reqs[2].text, /telemetry shall emit/)
+})
+
+test('BMAD v7.3: parseParkedIds extracts Parked and Dropped IDs from ## Notes', () => {
+  const parked = parseParkedIds(`## Notes
+
+- Parked: REQ-02 and OKR-2 deferred to phase 2.
+- Dropped: CAP-3, E01-REQ-09 removed.
+
+## Other
+
+- Parked: REQ-99 ignored outside Notes.
+`)
+  assert.deepEqual(parked, ['REQ-02', 'OKR-2', 'CAP-3', 'E01-REQ-09'])
 })

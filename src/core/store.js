@@ -20,8 +20,18 @@
 import { parseToml } from './toml.js'
 import { idOf, listOf, readFrontmatter, stringOf } from './frontmatter.js'
 
-/** The prefix every plan file shares. */
+/** The suffix every legacy plan file shares. */
 export const PLAN_SUFFIX = '-plan.md'
+
+/** The suffix BMAD v7.3 compact result receipt files share. */
+export const RESULT_SUFFIX = '-result.md'
+
+/** All recognized receipt/plan suffixes, newest first. */
+export const PLAN_SUFFIXES = [RESULT_SUFFIX, PLAN_SUFFIX]
+
+function stringList(value) {
+  return Array.isArray(value) ? value.map(String) : []
+}
 
 /**
  * The types the ticket store treats as a ticket in its own right.
@@ -51,7 +61,7 @@ export function slugify(title) {
  * Read the epic index of an initiative.
  *
  * @param {string|null} text - the contents of `tickets/tickets.toml`.
- * @returns {Array<{id: number|string|null, slug: string, title: string}>} the epics, in file order.
+ * @returns {Array<{id: number|string|null, slug: string, title: string, after: string[], covers: string[], invariants: string[], okrs: string[], context: string[]}>} the epics, in file order.
  */
 export function readEpicIndex(text) {
   if (typeof text !== 'string') return []
@@ -63,8 +73,11 @@ export function readEpicIndex(text) {
       id: row.id ?? null,
       slug: row.slug,
       title: row.title ?? '',
-      after: Array.isArray(row.after) ? row.after.map(String) : [],
-      covers: Array.isArray(row.covers) ? row.covers.map(String) : [],
+      after: stringList(row.after),
+      covers: stringList(row.covers),
+      invariants: stringList(row.invariants),
+      okrs: stringList(row.okrs),
+      context: stringList(row.context),
     }))
 }
 
@@ -77,7 +90,7 @@ export function readEpicIndex(text) {
  * epics and entries as.
  *
  * @param {string|null} text - the contents of `program-<slug>/tickets/tickets.toml`.
- * @returns {Array<{id: *, slug: string, title: string, after: string[]}>} the children, in file order.
+ * @returns {Array<{id: *, slug: string, title: string, after: string[], covers: string[], invariants: string[], okrs: string[], context: string[]}>} the children, in file order.
  */
 export function readInitiativeIndex(text) {
   if (typeof text !== 'string') return []
@@ -89,7 +102,11 @@ export function readInitiativeIndex(text) {
       id: row.id ?? null,
       slug: row.slug,
       title: typeof row.title === 'string' ? row.title : '',
-      after: Array.isArray(row.after) ? row.after.map(String) : [],
+      after: stringList(row.after),
+      covers: stringList(row.covers),
+      invariants: stringList(row.invariants),
+      okrs: stringList(row.okrs),
+      context: stringList(row.context),
     }))
 }
 
@@ -97,7 +114,7 @@ export function readInitiativeIndex(text) {
  * Read the story index inside one epic folder.
  *
  * @param {string|null} text - the contents of `tickets/epic-<slug>/tickets/tickets.toml`.
- * @returns {Array<{id: string, type: string, title: string, v6Key: string|null}>} the entries, in file order.
+ * @returns {Array<{id: string, type: string, title: string, v6Key: string|null, after: string[], covers: string[], invariants: string[], okrs: string[], context: string[], hitl: boolean, refine: boolean}>} the entries, in file order.
  */
 export function readStoryIndex(text) {
   if (typeof text !== 'string') return []
@@ -108,11 +125,12 @@ export function readStoryIndex(text) {
     type: typeof row.type === 'string' ? row.type : 'story',
     title: typeof row.title === 'string' ? row.title : '',
     v6Key: typeof row.v6_key === 'string' ? row.v6_key : null,
-    // Review patches a build wrote down and never ticked off. Counting them is
-    // the whole of B3: a ticked box is a patch that was applied.
     // what this ticket waits for, in `<epic id>.<entry id>` refs
-    after: Array.isArray(row.after) ? row.after.map(String) : [],
-    covers: Array.isArray(row.covers) ? row.covers.map(String) : [],
+    after: stringList(row.after),
+    covers: stringList(row.covers),
+    invariants: stringList(row.invariants),
+    okrs: stringList(row.okrs),
+    context: stringList(row.context),
     hitl: row.hitl === true,
     // a ticket the store still has to settle before it can be started
     refine: row.refine === true,
@@ -177,7 +195,7 @@ export function readPlan(text, path) {
     ticket: idOf(data, 'ticket'),
     status: stringOf(data, 'status') ?? '',
     blockedReason: stringOf(data, 'blocked_reason'),
-    baseline: stringOf(data, 'baseline_commit'),
+    baseline: stringOf(data, 'baseline_revision') ?? stringOf(data, 'baseline_commit'),
     context: listOf(data, 'context'),
   }
 }
@@ -221,7 +239,8 @@ export function linkPlans(entries, plans) {
     const wanted = `${entry.type}-${slugify(entry.title)}`
     const stemOf = (plan) => {
       const name = plan.path.slice(plan.path.lastIndexOf('/') + 1)
-      return name.endsWith(PLAN_SUFFIX) ? name.slice(0, -PLAN_SUFFIX.length) : null
+      const suffix = PLAN_SUFFIXES.find((s) => name.endsWith(s))
+      return suffix ? name.slice(0, -suffix.length) : null
     }
     const matches = (plan) => {
       if (plan.ticket !== null || claimed.has(plan.path)) return false
